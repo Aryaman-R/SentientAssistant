@@ -38,11 +38,30 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public final class ReplicatedDoc {
 
+    /**
+     * Phase 5 anti-replay: how far backwards (in HLC wall-ms) we tolerate
+     * a remote op from the same origin before counting it as suspicious.
+     * Real out-of-order delivery happens within seconds on LAN; a 5-min
+     * window is generous + still catches deliberate replay attacks.
+     */
+    private static final long REPLAY_TOLERANCE_MS = 5L * 60 * 1000;
+
     private final String originMasterId;
     private final ReplicatedState state;
     private final HlcClock clock;
     private final OpLog log;
     private final AtomicReference<OpListener> listener = new AtomicReference<>();
+
+    /**
+     * Per-origin highest HLC wall observed. Used by {@link #applyRemote(Op)}
+     * to detect suspicious "old" deliveries — see {@link #suspiciousReplays}.
+     */
+    private final java.util.concurrent.ConcurrentMap<String, Long> highestWallByOrigin =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Total count of remote ops rejected as too-far-backwards. Diagnostics only. */
+    private final java.util.concurrent.atomic.AtomicLong suspiciousReplays =
+            new java.util.concurrent.atomic.AtomicLong();
 
     /** Hook so the mesh layer can pick up newly emitted ops for gossip. */
     @FunctionalInterface
@@ -154,12 +173,34 @@ public final class ReplicatedDoc {
     public boolean applyRemote(Op op) {
         if (op == null) return false;
         if (log.contains(op.id)) return false;
+
+        // Phase 5 anti-replay: reject ops from a known origin whose HLC wall
+        // is more than REPLAY_TOLERANCE_MS behind the highest we've already
+        // accepted from that origin. CRDT idempotency already protects state
+        // (LWW + add-wins both ignore stale ops), but this prevents an
+        // attacker from spamming the op log with replays.
+        HLC opHlc = op.hlc();
+        String origin = op.origin == null ? "" : op.origin;
+        Long highest = highestWallByOrigin.get(origin);
+        if (highest != null && opHlc.wall < highest - REPLAY_TOLERANCE_MS) {
+            suspiciousReplays.incrementAndGet();
+            System.err.println("[ReplicatedDoc] dropping suspicious replay from " + origin
+                    + ": op wall=" + opHlc.wall + " < highest-tolerance="
+                    + (highest - REPLAY_TOLERANCE_MS));
+            return false;
+        }
+        // Track the new high-water mark.
+        highestWallByOrigin.merge(origin, opHlc.wall, Math::max);
+
         boolean changed = state.apply(op);
         persistSilently(op);
         clock.receive(op.hlc());
         fireListener(op, false);
         return changed;
     }
+
+    /** Diagnostics: total remote ops dropped as too-far-backwards. */
+    public long suspiciousReplaysCount() { return suspiciousReplays.get(); }
 
     // ── helpers ─────────────────────────────────────────
 
