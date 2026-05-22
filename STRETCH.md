@@ -12,7 +12,7 @@ items at the end.
 
 ---
 
-## 1. Ambient room awareness
+## 1. Ambient room awareness 🟡 *browser channel shipped*
 
 **Motivation.** Today the assistant is reactive — it answers when you speak.
 The most useful personal-AI products will be the ones that *know what's
@@ -265,7 +265,7 @@ talk about heat pumps?".
 
 ---
 
-## 7. Predictive briefing & proactive nudges
+## 7. Predictive briefing & proactive nudges ✅ *briefing engine shipped*
 
 **Motivation.** The assistant should occasionally speak first.
 Morning brief on the way to the kitchen ("good morning — three
@@ -309,7 +309,7 @@ from prediction beyond a threshold.
 
 ---
 
-## 8. Smart home actuation (Home Assistant + Matter)
+## 8. Smart home actuation (Home Assistant + Matter) ✅ *HA REST API shipped*
 
 **Motivation.** Voice + LLM + smart home is the holy trinity, and
 you have two of the three already. Adding the third means "Jarvis,
@@ -345,7 +345,7 @@ Routines can target devices.
 
 ---
 
-## 9. Multi-master mesh (CRDT sync)
+## 9. Multi-master mesh (CRDT sync) ✅ *Phases 1–5 shipped*
 
 **Motivation.** Today there's one master, full stop. If it's down,
 you're stuck. If you split your life across home Pi and work laptop,
@@ -461,7 +461,7 @@ one-click install from the UI.
 
 ---
 
-## 12. Cognitive coach (spaced repetition + Socratic tutor)
+## 12. Cognitive coach (spaced repetition + Socratic tutor) 🟡 *SM-2 flashcards shipped*
 
 **Motivation.** Most "AI assistants" make you smarter only by saving
 clicks. Sentient should make you smarter *for real*. Two features:
@@ -538,7 +538,7 @@ WebRTC + WS. Pi master is fine.
 
 ---
 
-## 14. Conversation git (replay, branch, audit)
+## 14. Conversation git (replay, branch, audit) ✅ *DAG + branch/audit shipped*
 
 **Motivation.** LLM conversations are write-once and forgettable
 today. Real engineering work wants the same toolchain as code:
