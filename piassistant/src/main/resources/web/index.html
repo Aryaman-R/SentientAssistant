@@ -685,6 +685,15 @@
                         <span class="setting-status" id="meshPeersBadge">0</span>
                     </div>
                     <div class="mesh-peer-list" id="meshPeerList"></div>
+
+                    <!-- Phase 4: mDNS discovered peers -->
+                    <div class="setting-status-row" style="margin-top:14px">
+                        <span class="setting-label">Discovered on LAN (mDNS)</span>
+                        <span class="setting-status" id="meshDiscoveredBadge">—</span>
+                        <button class="timer-btn play-btn" id="meshRefreshDiscoveredBtn" style="margin-left:auto">↻ RESCAN</button>
+                    </div>
+                    <div class="mesh-peer-list" id="meshDiscoveredList"></div>
+
                     <div class="settings-actions">
                         <button class="timer-btn play-btn" id="meshGenPhraseBtn">GENERATE PAIRING PHRASE</button>
                         <button class="timer-btn play-btn" id="meshPairBtn">PAIR WITH ANOTHER MASTER</button>

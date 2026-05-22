@@ -113,6 +113,13 @@
             <artifactId>onnxruntime</artifactId> <!-- or onnxruntime_gpu -->
             <version>1.22.0</version>
         </dependency>
+
+        <!-- mDNS for STRETCH §9 Phase 4 master auto-discovery -->
+        <dependency>
+            <groupId>org.jmdns</groupId>
+            <artifactId>jmdns</artifactId>
+            <version>3.5.9</version>
+        </dependency>
             </dependencies>
 
     <build>

@@ -36,6 +36,7 @@ public final class MeshService {
     private final ReplicatedDoc doc;
     private final PeerRegistry registry;
     private final MeshSyncBroadcaster broadcaster;
+    private MeshDiscovery discovery;
 
     /** Per-peer outbound connection state (keepalive client + backoff bookkeeping). */
     private final Map<String, OutboundLink> outboundLinks = new ConcurrentHashMap<>();
@@ -62,6 +63,14 @@ public final class MeshService {
     public ReplicatedDoc doc() { return doc; }
     public PeerRegistry registry() { return registry; }
     public MeshSyncBroadcaster broadcaster() { return broadcaster; }
+    public MeshDiscovery discovery() { return discovery; }
+
+    /**
+     * Hand the mesh service an already-constructed discovery object. Called
+     * by WebServer once it knows the listening port. Optional — if never set,
+     * mDNS is just not active and the UI's "discovered peers" list stays empty.
+     */
+    public void setDiscovery(MeshDiscovery d) { this.discovery = d; }
 
     /**
      * Public-safe snapshot for the UI: master id + every paired peer
@@ -95,6 +104,22 @@ public final class MeshService {
         }
         o.add("state", sd);
         o.addProperty("opLogPath", doc.log().path().toString());
+
+        // Phase 4 discovery diagnostics — empty/safe defaults if mDNS isn't up.
+        JsonObject disc = new JsonObject();
+        if (discovery != null) {
+            for (Map.Entry<String, Object> e : discovery.diagnostics().entrySet()) {
+                Object v = e.getValue();
+                if (v instanceof Number n) disc.addProperty(e.getKey(), n);
+                else if (v instanceof Boolean b) disc.addProperty(e.getKey(), b);
+                else disc.addProperty(e.getKey(), v == null ? "" : v.toString());
+            }
+        } else {
+            disc.addProperty("running", false);
+            disc.addProperty("lastError", "discovery not initialised");
+            disc.addProperty("discoveredCount", 0);
+        }
+        o.add("discovery", disc);
         return o;
     }
 

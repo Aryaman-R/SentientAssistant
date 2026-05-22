@@ -134,6 +134,19 @@ public class WebServer {
         // fans local ops out over it.
         mesh.startMaintenance();
 
+        // Phase 4: mDNS auto-discovery. We can only build this after start()
+        // because we need to know the actual listening port. mDNS init is
+        // best-effort: a failure (Docker, no multicast, weird firewall) just
+        // leaves discovery disabled.
+        try {
+            com.sentient.mesh.MeshDiscovery disc = new com.sentient.mesh.MeshDiscovery(
+                    mesh.masterId(), PORT);
+            mesh.setDiscovery(disc);
+            disc.start();
+        } catch (Exception e) {
+            System.err.println("[WebServer] mDNS discovery setup failed: " + e.getMessage());
+        }
+
         // Open browser automatically
         try {
             String os = System.getProperty("os.name").toLowerCase();
@@ -150,6 +163,9 @@ public class WebServer {
         if (listener != null)
             listener.stop();
         TextToSpeech.shutdown();
+        if (mesh.discovery() != null) {
+            try { mesh.discovery().stop(); } catch (Exception ignored) {}
+        }
         mesh.stopMaintenance();
         app.stop();
     }
@@ -2437,6 +2453,40 @@ public class WebServer {
             JsonObject out = new JsonObject();
             out.addProperty("success", removed);
             ctx.status(removed ? 200 : 404).result(out.toString());
+            ctx.contentType("application/json");
+        });
+
+        // Phase 4: list mDNS-discovered masters on the LAN. The UI's
+        // "DISCOVERED" section refreshes this and offers one-click PAIR.
+        app.get("/api/mesh/discovered", ctx -> {
+            JsonObject out = new JsonObject();
+            JsonArray arr = new JsonArray();
+            com.sentient.mesh.MeshDiscovery disc = mesh.discovery();
+            if (disc != null) {
+                for (com.sentient.mesh.MeshDiscovery.Discovered d : disc.snapshot()) {
+                    // Skip peers we've already paired with — UI shows them in
+                    // the paired list with a live/offline dot instead.
+                    if (d.masterId != null && !d.masterId.isEmpty()
+                            && mesh.registry().get(d.masterId) != null) {
+                        continue;
+                    }
+                    JsonObject o = new JsonObject();
+                    o.addProperty("masterId", d.masterId);
+                    o.addProperty("name", d.name);
+                    o.addProperty("host", d.host);
+                    o.addProperty("port", d.port);
+                    o.addProperty("lastSeenMs", d.lastSeenMs);
+                    o.addProperty("wsUrl", d.wsUrl);
+                    arr.add(o);
+                }
+                out.addProperty("running", disc.isRunning());
+                if (disc.lastError() != null) out.addProperty("error", disc.lastError());
+            } else {
+                out.addProperty("running", false);
+                out.addProperty("error", "discovery not initialised");
+            }
+            out.add("discovered", arr);
+            ctx.result(out.toString());
             ctx.contentType("application/json");
         });
 

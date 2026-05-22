@@ -3541,6 +3541,60 @@ if (meshPairBtn) meshPairBtn.addEventListener('click', showPairForm);
 if (meshPairSubmitBtn) meshPairSubmitBtn.addEventListener('click', meshSubmitPair);
 if (meshPairCancelBtn) meshPairCancelBtn.addEventListener('click', hidePairForm);
 
+// Phase 4 — mDNS discovery list
+const meshDiscoveredBadge = document.getElementById('meshDiscoveredBadge');
+const meshDiscoveredList = document.getElementById('meshDiscoveredList');
+const meshRefreshDiscoveredBtn = document.getElementById('meshRefreshDiscoveredBtn');
+
+async function refreshMeshDiscovered() {
+    if (!meshDiscoveredList) return;
+    if (meshDiscoveredBadge) meshDiscoveredBadge.textContent = '…';
+    try {
+        const r = await fetch(api('/api/mesh/discovered'));
+        if (!r.ok) {
+            if (meshDiscoveredBadge) meshDiscoveredBadge.textContent = `HTTP ${r.status}`;
+            return;
+        }
+        const data = await r.json();
+        const list = data.discovered || [];
+        if (meshDiscoveredBadge) {
+            if (!data.running) {
+                meshDiscoveredBadge.textContent = data.error ? `disabled (${data.error})` : 'disabled';
+            } else {
+                meshDiscoveredBadge.textContent = list.length === 0 ? 'none on LAN' : `${list.length} found`;
+            }
+        }
+        if (list.length === 0) {
+            meshDiscoveredList.innerHTML = '';
+            return;
+        }
+        meshDiscoveredList.innerHTML = list.map(d => `
+            <div class="mesh-peer-row">
+                <span class="mesh-peer-id" title="${d.masterId || d.name}">${abbrevId(d.masterId || d.name)}</span>
+                <span class="mesh-peer-url">${d.host}:${d.port}</span>
+                <span class="mesh-peer-meta">via mDNS</span>
+                <button class="timer-btn play-btn" data-mesh-discovered-pair="${d.host}:${d.port}"
+                        style="margin-left:auto;padding:2px 8px;font-size:11px">PAIR…</button>
+            </div>
+        `).join('');
+        meshDiscoveredList.querySelectorAll('button[data-mesh-discovered-pair]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                // Prefill the pair form with this peer's host:port so the user
+                // only has to type the phrase the other master generated.
+                showPairForm();
+                if (meshPairHost) meshPairHost.value = btn.dataset.meshDiscoveredPair;
+                if (meshPairPhrase) meshPairPhrase.focus();
+            });
+        });
+    } catch (e) {
+        if (meshDiscoveredBadge) meshDiscoveredBadge.textContent = 'unreachable';
+    }
+}
+
+if (meshRefreshDiscoveredBtn) meshRefreshDiscoveredBtn.addEventListener('click', refreshMeshDiscovered);
+setTimeout(refreshMeshDiscovered, 1800);
+setInterval(refreshMeshDiscovered, 10_000);
+
 setTimeout(refreshMeshInfo, 1500);
 
 // ── Vault UI (credentials + env vars) ───────────────────
