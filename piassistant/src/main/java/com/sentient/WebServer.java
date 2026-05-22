@@ -62,6 +62,7 @@ public class WebServer {
     private final com.sentient.service.ChatGraphStore chatGraph;
     private final com.sentient.service.EventLog eventLog;
     private final com.sentient.service.BriefingService briefings;
+    private final com.sentient.service.HomeAssistantService homeAssistant;
     private Listener listener;
 
     // Active WebSocket clients
@@ -109,6 +110,8 @@ public class WebServer {
         // STRETCH §7: event log + scheduled briefings. Per-master, never replicates.
         this.eventLog = new com.sentient.service.EventLog();
         this.briefings = new com.sentient.service.BriefingService(this::broadcast);
+        // STRETCH §8: optional Home Assistant integration.
+        this.homeAssistant = new com.sentient.service.HomeAssistantService();
 
         this.app = Javalin.create(config -> {
             config.staticFiles.add("/web", Location.CLASSPATH);
@@ -834,6 +837,45 @@ public class WebServer {
                     cmdMsg.addProperty("type", "command");
                     cmdMsg.addProperty("action", "ADD_EVENT");
                     cmdMsg.addProperty("param", evTitle);
+                    broadcast(cmdMsg);
+                    continue;
+                }
+
+                // Handle DEVICE server-side (STRETCH §8 — Home Assistant)
+                // Tag shape: [CMD:DEVICE:<entity_id>:<action>:<arg>]
+                // The 4-piece "arg" is optional (e.g. brightness for dim).
+                if ("DEVICE".equals(cmd[0]) && cmd[1] != null) {
+                    String[] parts = cmd[1].split(":", 4);
+                    String entityId = parts.length > 0 ? parts[0].trim() : "";
+                    String action = parts.length > 1 ? parts[1].trim() : "turn_on";
+                    String arg = parts.length > 2 ? parts[2].trim() : "";
+                    JsonObject args = new JsonObject();
+                    if (!arg.isEmpty()) {
+                        // Try numeric first (brightness 0-100, temperature, etc.)
+                        try {
+                            args.addProperty("brightness_pct", Integer.parseInt(arg));
+                        } catch (NumberFormatException nfe) {
+                            args.addProperty("value", arg);
+                        }
+                    }
+                    JsonObject cmdMsg = new JsonObject();
+                    cmdMsg.addProperty("type", "command");
+                    cmdMsg.addProperty("action", "DEVICE");
+                    cmdMsg.addProperty("param", entityId + " · " + action);
+                    if (!homeAssistant.isConfigured()) {
+                        cmdMsg.addProperty("success", false);
+                        cmdMsg.addProperty("message", "Home Assistant not configured.");
+                        broadcast(cmdMsg);
+                        continue;
+                    }
+                    try {
+                        JsonObject result = homeAssistant.callService(entityId, action, args);
+                        cmdMsg.addProperty("success", result.has("success") && result.get("success").getAsBoolean());
+                        if (result.has("error")) cmdMsg.addProperty("message", result.get("error").getAsString());
+                    } catch (Exception e) {
+                        cmdMsg.addProperty("success", false);
+                        cmdMsg.addProperty("message", e.getMessage() == null ? "error" : e.getMessage());
+                    }
                     broadcast(cmdMsg);
                     continue;
                 }
@@ -2482,6 +2524,65 @@ public class WebServer {
             out.addProperty("success", removed);
             ctx.status(removed ? 200 : 404).result(out.toString());
             ctx.contentType("application/json");
+        });
+
+        // ── Home Assistant (STRETCH §8) Endpoints ───────────
+        app.get("/api/homeassistant/config", ctx -> {
+            ctx.result(homeAssistant.publicConfig().toString());
+            ctx.contentType("application/json");
+        });
+        app.put("/api/homeassistant/config", ctx -> {
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            String url = body.has("baseUrl") ? body.get("baseUrl").getAsString() : null;
+            String tok = body.has("token") ? body.get("token").getAsString() : null;
+            homeAssistant.setConfig(url, tok);
+            ctx.result(homeAssistant.publicConfig().toString());
+            ctx.contentType("application/json");
+        });
+        app.delete("/api/homeassistant/config", ctx -> {
+            homeAssistant.clear();
+            ctx.result("{\"success\":true}");
+            ctx.contentType("application/json");
+        });
+        app.get("/api/homeassistant/ping", ctx -> {
+            ctx.result(homeAssistant.ping().toString());
+            ctx.contentType("application/json");
+        });
+        app.get("/api/homeassistant/devices", ctx -> {
+            try {
+                JsonObject out = new JsonObject();
+                JsonArray arr = new JsonArray();
+                for (JsonObject d : homeAssistant.listDevices()) arr.add(d);
+                out.add("devices", arr);
+                out.addProperty("count", arr.size());
+                ctx.result(out.toString());
+                ctx.contentType("application/json");
+            } catch (Exception e) {
+                ctx.status(500).result("{\"error\":\""
+                        + (e.getMessage() == null ? "exception" : e.getMessage()).replace("\"", "'") + "\"}");
+                ctx.contentType("application/json");
+            }
+        });
+        app.post("/api/homeassistant/call", ctx -> {
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            String entityId = getStr(body, "entity_id", "");
+            String action = getStr(body, "action", "");
+            JsonObject args = body.has("args") && body.get("args").isJsonObject()
+                    ? body.getAsJsonObject("args")
+                    : new JsonObject();
+            if (body.has("confirmed")) args.addProperty("confirmed", body.get("confirmed").getAsBoolean());
+            try {
+                JsonObject result = homeAssistant.callService(entityId, action, args);
+                int status = result.has("success") && result.get("success").getAsBoolean() ? 200 : 400;
+                ctx.status(status).result(result.toString());
+                ctx.contentType("application/json");
+            } catch (Exception e) {
+                ctx.status(500).result("{\"error\":\""
+                        + (e.getMessage() == null ? "exception" : e.getMessage()).replace("\"", "'") + "\"}");
+                ctx.contentType("application/json");
+            }
         });
 
         // ── Briefings (STRETCH §7) Endpoints ────────────────

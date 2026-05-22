@@ -734,6 +734,38 @@
                     <div class="setting-feedback" id="meshFeedback"></div>
                 </div>
 
+                <!-- ── Smart Home / Home Assistant (STRETCH §8) ── -->
+                <div class="settings-group" id="settingsHomeAssistant">
+                    <div class="panel-sub-header">SMART HOME · HOME ASSISTANT</div>
+                    <div class="setting-hint">
+                        STRETCH §8. Connect a self-hosted Home Assistant instance to control
+                        lights, switches, climate, etc. via voice and chat. Devices in the
+                        protected domains (<code>lock</code>, <code>cover</code>,
+                        <code>alarm_control_panel</code>) require explicit confirmation before
+                        any action runs. The LLM emits
+                        <code>[CMD:DEVICE:&lt;entity_id&gt;:&lt;action&gt;:&lt;arg&gt;]</code>
+                        tags; this master executes them.
+                    </div>
+                    <div class="setting-status-row">
+                        <span class="setting-label">URL</span>
+                        <input type="text" id="haUrl" placeholder="http://192.168.1.42:8123"
+                               style="flex:1;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 8px;font-family:monospace">
+                    </div>
+                    <div class="setting-status-row">
+                        <span class="setting-label">Long-lived token</span>
+                        <input type="password" id="haToken" placeholder="(unchanged if blank)"
+                               style="flex:1;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 8px;font-family:monospace">
+                    </div>
+                    <div class="settings-actions">
+                        <button class="timer-btn play-btn" id="haSaveBtn">SAVE</button>
+                        <button class="timer-btn play-btn" id="haTestBtn">TEST CONNECTION</button>
+                        <button class="timer-btn play-btn" id="haDevicesBtn">REFRESH DEVICES</button>
+                        <button class="timer-btn stop-btn" id="haClearBtn">CLEAR</button>
+                    </div>
+                    <div class="setting-feedback" id="haFeedback"></div>
+                    <div class="ha-device-list" id="haDeviceList"></div>
+                </div>
+
                 <!-- ── Briefings (STRETCH §7 — proactive nudges) ── -->
                 <div class="settings-group" id="settingsBriefings">
                     <div class="panel-sub-header">BRIEFINGS · PROACTIVE NUDGES</div>

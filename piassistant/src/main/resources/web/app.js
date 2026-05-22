@@ -3857,6 +3857,135 @@ if (briefCancelBtn) briefCancelBtn.addEventListener('click', () => { if (briefEd
 if (briefQuietSaveBtn) briefQuietSaveBtn.addEventListener('click', saveBriefQuietHours);
 setTimeout(refreshBriefings, 1900);
 
+// ── Home Assistant (STRETCH §8) UI ───────────────────────
+const haUrl = document.getElementById('haUrl');
+const haToken = document.getElementById('haToken');
+const haSaveBtn = document.getElementById('haSaveBtn');
+const haTestBtn = document.getElementById('haTestBtn');
+const haDevicesBtn = document.getElementById('haDevicesBtn');
+const haClearBtn = document.getElementById('haClearBtn');
+const haFeedback = document.getElementById('haFeedback');
+const haDeviceList = document.getElementById('haDeviceList');
+
+function haShowFeedback(text, kind) {
+    if (!haFeedback) return;
+    haFeedback.textContent = text || '';
+    haFeedback.className = kind === 'error' ? 'setting-feedback error'
+            : kind === 'success' ? 'setting-feedback success' : 'setting-feedback';
+}
+
+async function refreshHaConfig() {
+    if (!haUrl) return;
+    try {
+        const r = await fetch(api('/api/homeassistant/config'));
+        if (!r.ok) return;
+        const cfg = await r.json();
+        if (haUrl && document.activeElement !== haUrl) haUrl.value = cfg.baseUrl || '';
+        if (haToken) haToken.placeholder = cfg.hasToken ? '(token stored — leave blank to keep)' : 'long-lived access token';
+    } catch (e) {}
+}
+
+async function saveHaConfig() {
+    if (!haUrl || !haToken) return;
+    const body = { baseUrl: haUrl.value.trim() };
+    if (haToken.value && haToken.value.length > 0) body.token = haToken.value;
+    try {
+        const r = await fetch(api('/api/homeassistant/config'), {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+        if (r.ok) {
+            haShowFeedback('Saved.', 'success');
+            if (haToken) haToken.value = '';
+            refreshHaConfig();
+        } else {
+            haShowFeedback(`Save failed: HTTP ${r.status}`, 'error');
+        }
+    } catch (e) {
+        haShowFeedback('Save failed: ' + (e.message || e), 'error');
+    }
+}
+
+async function testHa() {
+    haShowFeedback('Testing…', '');
+    try {
+        const r = await fetch(api('/api/homeassistant/ping'));
+        const d = await r.json();
+        if (d.ok) {
+            haShowFeedback('Connection OK · HA says: ' + (d.message || 'API up'), 'success');
+        } else {
+            haShowFeedback('Connection failed: ' + (d.error || `HTTP ${d.status}`), 'error');
+        }
+    } catch (e) {
+        haShowFeedback('Test failed: ' + (e.message || e), 'error');
+    }
+}
+
+async function refreshHaDevices() {
+    if (!haDeviceList) return;
+    haShowFeedback('Loading devices…', '');
+    try {
+        const r = await fetch(api('/api/homeassistant/devices'));
+        if (!r.ok) {
+            haDeviceList.innerHTML = '';
+            const err = await r.json().catch(() => ({}));
+            haShowFeedback('Devices error: ' + (err.error || `HTTP ${r.status}`), 'error');
+            return;
+        }
+        const data = await r.json();
+        const devices = data.devices || [];
+        haShowFeedback(`${devices.length} device(s) loaded.`, 'success');
+        haDeviceList.innerHTML = devices.slice(0, 200).map(d => `
+            <div class="ha-device-row">
+                <span class="ha-device-domain">${d.domain}</span>
+                <span class="ha-device-name">${d.name || d.entity_id}</span>
+                <span class="ha-device-entity">${d.entity_id}</span>
+                <span class="ha-device-state">${d.state}</span>
+                <div class="ha-device-actions">
+                    <button class="timer-btn play-btn" data-ha-call="${d.entity_id}|toggle" style="padding:2px 6px;font-size:10px">TOGGLE</button>
+                    <button class="timer-btn play-btn" data-ha-call="${d.entity_id}|turn_on" style="padding:2px 6px;font-size:10px">ON</button>
+                    <button class="timer-btn play-btn" data-ha-call="${d.entity_id}|turn_off" style="padding:2px 6px;font-size:10px">OFF</button>
+                </div>
+            </div>
+        `).join('');
+        haDeviceList.querySelectorAll('button[data-ha-call]').forEach(b => {
+            b.addEventListener('click', async () => {
+                const [eid, action] = b.dataset.haCall.split('|');
+                const isProtected = /^(lock|cover|alarm_control_panel)\./.test(eid);
+                const confirmed = isProtected
+                    ? confirm(`Send "${action}" to ${eid}?\nThis is a protected device (locks/doors/alarms).`)
+                    : true;
+                if (isProtected && !confirmed) return;
+                try {
+                    const r = await fetch(api('/api/homeassistant/call'), {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ entity_id: eid, action, confirmed })
+                    });
+                    const d = await r.json();
+                    if (d.success) haShowFeedback(`${eid} · ${action} OK`, 'success');
+                    else haShowFeedback(`${eid} · ${action} failed: ${d.error || d.message || 'HTTP ' + d.status}`, 'error');
+                } catch (e) {
+                    haShowFeedback('Call failed: ' + (e.message || e), 'error');
+                }
+            });
+        });
+    } catch (e) {
+        haShowFeedback('Devices error: ' + (e.message || e), 'error');
+    }
+}
+
+if (haSaveBtn) haSaveBtn.addEventListener('click', saveHaConfig);
+if (haTestBtn) haTestBtn.addEventListener('click', testHa);
+if (haDevicesBtn) haDevicesBtn.addEventListener('click', refreshHaDevices);
+if (haClearBtn) haClearBtn.addEventListener('click', async () => {
+    if (!confirm('Clear stored HA URL + token?')) return;
+    await fetch(api('/api/homeassistant/config'), { method: 'DELETE' });
+    if (haUrl) haUrl.value = '';
+    refreshHaConfig();
+    haShowFeedback('Cleared.', 'success');
+});
+setTimeout(refreshHaConfig, 2000);
+
 // Phase 4 — mDNS discovery list
 const meshDiscoveredBadge = document.getElementById('meshDiscoveredBadge');
 const meshDiscoveredList = document.getElementById('meshDiscoveredList');
