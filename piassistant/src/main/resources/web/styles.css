@@ -2944,6 +2944,33 @@ body {
     border: 1px solid var(--border-dark);
     border-radius: 6px;
 }
+
+/* ── Chat graph (STRETCH §14) ───────────────────────── */
+.chat-graph-list { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; max-height: 360px; overflow-y: auto; }
+.chat-graph-row {
+    display: grid;
+    grid-template-columns: 70px 1fr auto auto;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 10px;
+    background: var(--bg-item);
+    border: 1px solid var(--border-dark);
+    border-radius: 5px;
+    font-size: 12px;
+}
+.chat-graph-row-assistant { border-left: 3px solid var(--accent-blue); }
+.chat-graph-row-user { border-left: 3px solid var(--accent-green); }
+.chat-graph-role { font-weight: 600; color: var(--text-secondary); font-size: 10px; letter-spacing: 1px; }
+.chat-graph-content { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); }
+.chat-graph-meta { color: var(--text-muted); font-size: 11px; font-family: ui-monospace, Menlo, monospace; }
+.chat-graph-actions { display: flex; gap: 4px; }
+.chat-graph-audit {
+    margin-top: 12px;
+    padding: 12px;
+    background: var(--bg-item);
+    border: 1px solid var(--border-dark);
+    border-radius: 6px;
+}
 .mesh-phrase-text {
     font-family: ui-monospace, Menlo, monospace;
     font-size: 18px;

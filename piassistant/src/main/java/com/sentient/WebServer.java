@@ -59,6 +59,7 @@ public class WebServer {
     private final CredentialVault vault;
     private final SetupService setup;
     private final com.sentient.mesh.MeshService mesh;
+    private final com.sentient.service.ChatGraphStore chatGraph;
     private Listener listener;
 
     // Active WebSocket clients
@@ -101,6 +102,8 @@ public class WebServer {
         this.mesh = new com.sentient.mesh.MeshService(
                 ProfileManager.getInstance().replicatedDoc(),
                 new com.sentient.mesh.PeerRegistry());
+        // STRETCH §14: Conversation DAG. Per-master, never replicates.
+        this.chatGraph = new com.sentient.service.ChatGraphStore();
 
         this.app = Javalin.create(config -> {
             config.staticFiles.add("/web", Location.CLASSPATH);
@@ -736,6 +739,14 @@ public class WebServer {
         final String engineLabel = chosen;
         memory.remember("chat", "user", text, "engine:" + engineLabel);
 
+        // STRETCH §14: append the user turn to the chat DAG so future "branch
+        // from here" / "audit" actions have a stable handle.
+        java.util.List<String> attachments = new java.util.ArrayList<>();
+        if (fileName != null && !fileName.isEmpty()) attachments.add(fileName);
+        if (imageBase64 != null && !imageBase64.isEmpty()) attachments.add("image");
+        final String userNodeId = chatGraph.append(currentSessionId.isEmpty() ? "default" : currentSessionId,
+                "user", text, null, null, attachments, null);
+
         future.thenAccept(response -> {
             List<String[]> commands = extractCommands(response);
             String cleanResponse = CMD_PATTERN.matcher(response).replaceAll("").trim()
@@ -744,6 +755,14 @@ public class WebServer {
             // Capture the assistant turn too, so retrieval can surface both sides.
             if (!cleanResponse.isEmpty()) {
                 memory.remember("chat", "assistant", cleanResponse, "engine:" + engineLabel);
+            }
+
+            // STRETCH §14: append the assistant turn to the chat DAG.
+            if (!cleanResponse.isEmpty()) {
+                java.util.List<String> toolNames = new java.util.ArrayList<>();
+                for (String[] c : commands) toolNames.add(c[0]);
+                chatGraph.append(currentSessionId.isEmpty() ? "default" : currentSessionId,
+                        "assistant", cleanResponse, engineLabel, toolNames, null, userNodeId);
             }
 
             // Check if AI wants to continue conversation
@@ -2453,6 +2472,51 @@ public class WebServer {
             JsonObject out = new JsonObject();
             out.addProperty("success", removed);
             ctx.status(removed ? 200 : 404).result(out.toString());
+            ctx.contentType("application/json");
+        });
+
+        // ── Chat-graph (STRETCH §14) Endpoints ──────────────
+        // List every node (small responses; we don't paginate yet — this
+        // file is one user's lifetime of chat, small enough to fit).
+        app.get("/api/chat/graph", ctx -> {
+            JsonObject out = new JsonObject();
+            JsonArray arr = new JsonArray();
+            for (JsonObject n : chatGraph.all()) arr.add(n);
+            out.add("nodes", arr);
+            for (java.util.Map.Entry<String, Object> e : chatGraph.diagnostics().entrySet()) {
+                Object v = e.getValue();
+                if (v instanceof Number n) out.addProperty(e.getKey(), n);
+                else out.addProperty(e.getKey(), v == null ? "" : v.toString());
+            }
+            ctx.result(out.toString());
+            ctx.contentType("application/json");
+        });
+        // Audit a single node — node body + full path from root.
+        app.get("/api/chat/graph/audit/{id}", ctx -> {
+            String id = ctx.pathParam("id");
+            JsonObject node = chatGraph.get(id);
+            if (node == null) {
+                ctx.status(404).result("{\"error\":\"unknown node\"}");
+                return;
+            }
+            JsonObject out = new JsonObject();
+            out.add("node", node);
+            JsonArray path = new JsonArray();
+            for (JsonObject n : chatGraph.pathToHead(id)) path.add(n);
+            out.add("path", path);
+            ctx.result(out.toString());
+            ctx.contentType("application/json");
+        });
+        // Branch from a node: set this session's head to that node, so the
+        // next chat turn forks from there instead of the current leaf.
+        app.post("/api/chat/graph/branch/{id}", ctx -> {
+            String id = ctx.pathParam("id");
+            String sid = currentSessionId.isEmpty() ? "default" : currentSessionId;
+            boolean ok = chatGraph.setHead(sid, id);
+            JsonObject out = new JsonObject();
+            out.addProperty("success", ok);
+            out.addProperty("head", chatGraph.headFor(sid));
+            ctx.status(ok ? 200 : 404).result(out.toString());
             ctx.contentType("application/json");
         });
 

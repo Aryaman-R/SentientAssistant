@@ -3541,6 +3541,122 @@ if (meshPairBtn) meshPairBtn.addEventListener('click', showPairForm);
 if (meshPairSubmitBtn) meshPairSubmitBtn.addEventListener('click', meshSubmitPair);
 if (meshPairCancelBtn) meshPairCancelBtn.addEventListener('click', hidePairForm);
 
+// ── Chat graph (STRETCH §14) UI ──────────────────────────
+const chatGraphCountBadge = document.getElementById('chatGraphCountBadge');
+const chatGraphList = document.getElementById('chatGraphList');
+const chatGraphRefreshBtn = document.getElementById('chatGraphRefreshBtn');
+const chatGraphAudit = document.getElementById('chatGraphAudit');
+const chatGraphFeedback = document.getElementById('chatGraphFeedback');
+
+function abbrevText(s, max) {
+    if (!s) return '';
+    const flat = s.replace(/\s+/g, ' ');
+    return flat.length > max ? flat.slice(0, max - 1) + '…' : flat;
+}
+
+function chatGraphShowFeedback(text, kind) {
+    if (!chatGraphFeedback) return;
+    chatGraphFeedback.textContent = text || '';
+    chatGraphFeedback.className = kind === 'error' ? 'setting-feedback error'
+            : kind === 'success' ? 'setting-feedback success' : 'setting-feedback';
+}
+
+async function refreshChatGraph() {
+    if (!chatGraphList) return;
+    if (chatGraphCountBadge) chatGraphCountBadge.textContent = '…';
+    try {
+        const r = await fetch(api('/api/chat/graph'));
+        if (!r.ok) {
+            if (chatGraphCountBadge) chatGraphCountBadge.textContent = `HTTP ${r.status}`;
+            return;
+        }
+        const data = await r.json();
+        const nodes = data.nodes || [];
+        if (chatGraphCountBadge) chatGraphCountBadge.textContent = String(nodes.length);
+        if (nodes.length === 0) {
+            chatGraphList.innerHTML = '<div class="setting-hint" style="margin-top:6px">No chat turns recorded yet.</div>';
+            return;
+        }
+        // Show most-recent first.
+        const sorted = nodes.slice().sort((a, b) => (b.ts || 0) - (a.ts || 0));
+        chatGraphList.innerHTML = sorted.slice(0, 40).map(n => {
+            const time = new Date(n.ts || 0).toLocaleString();
+            const tools = (n.tools_used || []).length;
+            const toolsTxt = tools > 0 ? ` · ${tools} tool${tools === 1 ? '' : 's'}` : '';
+            const model = n.model ? ` · ${n.model}` : '';
+            const roleClass = n.role === 'assistant' ? 'chat-graph-row-assistant' : 'chat-graph-row-user';
+            return `
+                <div class="chat-graph-row ${roleClass}">
+                    <span class="chat-graph-role">${(n.role || '?').toUpperCase()}</span>
+                    <span class="chat-graph-content" title="${(n.content || '').replace(/"/g, '&quot;')}">${abbrevText(n.content, 70)}</span>
+                    <span class="chat-graph-meta">${time}${model}${toolsTxt}</span>
+                    <div class="chat-graph-actions">
+                        <button class="timer-btn play-btn" data-graph-audit="${n.id}" style="padding:2px 8px;font-size:11px">AUDIT</button>
+                        <button class="timer-btn play-btn" data-graph-branch="${n.id}" style="padding:2px 8px;font-size:11px">BRANCH</button>
+                    </div>
+                </div>
+            `;
+        }).join('');
+        chatGraphList.querySelectorAll('button[data-graph-audit]').forEach(btn => {
+            btn.addEventListener('click', () => showChatGraphAudit(btn.dataset.graphAudit));
+        });
+        chatGraphList.querySelectorAll('button[data-graph-branch]').forEach(btn => {
+            btn.addEventListener('click', () => chatGraphBranch(btn.dataset.graphBranch));
+        });
+    } catch (e) {
+        if (chatGraphCountBadge) chatGraphCountBadge.textContent = 'unreachable';
+    }
+}
+
+async function showChatGraphAudit(id) {
+    if (!chatGraphAudit) return;
+    try {
+        const r = await fetch(api('/api/chat/graph/audit/' + encodeURIComponent(id)));
+        if (!r.ok) {
+            chatGraphAudit.style.display = 'block';
+            chatGraphAudit.innerHTML = `<div class="setting-feedback error">Audit lookup failed: HTTP ${r.status}</div>`;
+            return;
+        }
+        const data = await r.json();
+        const n = data.node;
+        const path = data.path || [];
+        chatGraphAudit.style.display = 'block';
+        chatGraphAudit.innerHTML = `
+            <div class="panel-sub-header" style="margin-top:10px">AUDIT · ${n.id}</div>
+            <div class="setting-status-row"><span class="setting-label">Role</span><span class="setting-status">${n.role}</span></div>
+            <div class="setting-status-row"><span class="setting-label">Model / engine</span><span class="setting-status">${n.model || '—'}</span></div>
+            <div class="setting-status-row"><span class="setting-label">Tools</span><span class="setting-status">${(n.tools_used || []).join(', ') || '—'}</span></div>
+            <div class="setting-status-row"><span class="setting-label">Timestamp</span><span class="setting-status">${new Date(n.ts).toISOString()}</span></div>
+            <div class="setting-status-row"><span class="setting-label">Parents</span><span class="setting-status">${(n.parents || []).join(', ') || '(root)'}</span></div>
+            <div class="setting-hint" style="margin-top:8px">Content</div>
+            <pre style="white-space:pre-wrap;background:var(--bg-item);padding:8px;border:1px solid var(--border-dark);border-radius:6px;font-family:ui-monospace,Menlo,monospace;font-size:12px">${(n.content || '').replace(/</g,'&lt;')}</pre>
+            <div class="setting-hint" style="margin-top:8px">Path (${path.length} nodes) — root → leaf</div>
+            <ol style="font-family:ui-monospace,Menlo,monospace;font-size:11px;padding-left:20px;margin-top:4px">
+                ${path.map(p => `<li>[${(p.role || '?').toUpperCase()}] ${abbrevText(p.content, 80)}</li>`).join('')}
+            </ol>
+        `;
+    } catch (e) {
+        chatGraphShowFeedback('Audit failed: ' + (e.message || e), 'error');
+    }
+}
+
+async function chatGraphBranch(id) {
+    try {
+        const r = await fetch(api('/api/chat/graph/branch/' + encodeURIComponent(id)), { method: 'POST' });
+        if (r.ok) {
+            const data = await r.json();
+            chatGraphShowFeedback(`Branched. Next chat turn will fork from this node. (head=${(data.head || '').slice(0, 12)}…)`, 'success');
+        } else {
+            chatGraphShowFeedback(`Branch failed: HTTP ${r.status}`, 'error');
+        }
+    } catch (e) {
+        chatGraphShowFeedback('Branch failed: ' + (e.message || e), 'error');
+    }
+}
+
+if (chatGraphRefreshBtn) chatGraphRefreshBtn.addEventListener('click', refreshChatGraph);
+setTimeout(refreshChatGraph, 1700);
+
 // Phase 4 — mDNS discovery list
 const meshDiscoveredBadge = document.getElementById('meshDiscoveredBadge');
 const meshDiscoveredList = document.getElementById('meshDiscoveredList');

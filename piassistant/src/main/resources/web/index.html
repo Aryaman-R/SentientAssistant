@@ -734,6 +734,25 @@
                     <div class="setting-feedback" id="meshFeedback"></div>
                 </div>
 
+                <!-- ── Chat Graph (STRETCH §14 — conversation DAG) ── -->
+                <div class="settings-group" id="settingsChatGraph">
+                    <div class="panel-sub-header">CHAT GRAPH · BRANCH / AUDIT</div>
+                    <div class="setting-hint">
+                        STRETCH §14. Every chat turn is a content-addressed node in a DAG. Click
+                        a node to inspect its full audit trail (parent chain, engine, tools used);
+                        click <strong>BRANCH</strong> to make the next chat turn fork from that
+                        node instead of from the current leaf.
+                    </div>
+                    <div class="setting-status-row">
+                        <span class="setting-label">Stored nodes</span>
+                        <span class="setting-status" id="chatGraphCountBadge">…</span>
+                        <button class="timer-btn play-btn" id="chatGraphRefreshBtn" style="margin-left:auto">↻ REFRESH</button>
+                    </div>
+                    <div class="chat-graph-list" id="chatGraphList"></div>
+                    <div class="chat-graph-audit" id="chatGraphAudit" style="display:none"></div>
+                    <div class="setting-feedback" id="chatGraphFeedback"></div>
+                </div>
+
                 <!-- ── Tailscale Funnel (public URL on the master) ── -->
                 <div class="settings-group" id="settingsTailscale">
                     <div class="panel-sub-header">REMOTE ACCESS · TAILSCALE FUNNEL</div>
