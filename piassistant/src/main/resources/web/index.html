@@ -734,6 +734,57 @@
                     <div class="setting-feedback" id="meshFeedback"></div>
                 </div>
 
+                <!-- ── Briefings (STRETCH §7 — proactive nudges) ── -->
+                <div class="settings-group" id="settingsBriefings">
+                    <div class="panel-sub-header">BRIEFINGS · PROACTIVE NUDGES</div>
+                    <div class="setting-hint">
+                        STRETCH §7. Schedule markdown briefings that fire at a given local time.
+                        Slots: <code>{{username}}</code>, <code>{{day}}</code>, <code>{{date}}</code>,
+                        <code>{{time}}</code>, <code>{{commitments}}</code>, <code>{{habits}}</code>,
+                        <code>{{goals}}</code>, <code>{{tasks_today}}</code>.
+                    </div>
+                    <div class="setting-status-row">
+                        <span class="setting-label">Quiet hours</span>
+                        <input type="text" id="briefQuietStart" maxlength="5" placeholder="23:00"
+                               style="width:60px;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 6px;font-family:monospace">
+                        <span style="color:var(--text-secondary)">→</span>
+                        <input type="text" id="briefQuietEnd" maxlength="5" placeholder="07:00"
+                               style="width:60px;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 6px;font-family:monospace">
+                        <button class="timer-btn play-btn" id="briefQuietSaveBtn" style="margin-left:auto">SAVE QUIET HOURS</button>
+                    </div>
+                    <div class="brief-list" id="briefList"></div>
+
+                    <div class="settings-actions" style="margin-top:10px">
+                        <button class="timer-btn play-btn" id="briefAddBtn">+ ADD BRIEFING</button>
+                        <button class="timer-btn play-btn" id="briefRefreshBtn">↻ REFRESH</button>
+                    </div>
+                    <div class="brief-edit" id="briefEdit" style="display:none">
+                        <div class="setting-status-row">
+                            <span class="setting-label">Name</span>
+                            <input type="text" id="briefName" placeholder="Morning brief"
+                                   style="flex:1;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 8px">
+                        </div>
+                        <div class="setting-status-row">
+                            <span class="setting-label">Time (HH:MM)</span>
+                            <input type="text" id="briefTime" maxlength="5" placeholder="07:30"
+                                   style="width:80px;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 6px;font-family:monospace">
+                            <span class="setting-label" style="margin-left:14px">Days</span>
+                            <span id="briefDays" style="display:flex;gap:4px"></span>
+                        </div>
+                        <div class="setting-status-row" style="align-items:flex-start">
+                            <span class="setting-label">Template</span>
+                            <textarea id="briefTemplate" rows="3"
+                                      style="flex:1;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:6px;font-family:monospace;resize:vertical"
+                                      placeholder="Good morning, {{username}}."></textarea>
+                        </div>
+                        <div class="settings-actions">
+                            <button class="timer-btn play-btn" id="briefSaveBtn">SAVE</button>
+                            <button class="timer-btn stop-btn" id="briefCancelBtn">CANCEL</button>
+                        </div>
+                    </div>
+                    <div class="setting-feedback" id="briefFeedback"></div>
+                </div>
+
                 <!-- ── Chat Graph (STRETCH §14 — conversation DAG) ── -->
                 <div class="settings-group" id="settingsChatGraph">
                     <div class="panel-sub-header">CHAT GRAPH · BRANCH / AUDIT</div>

@@ -65,6 +65,23 @@ public final class BrowserWsCheck {
                     .uri(URI.create("http://localhost:7070/api/vault/env/PHASE3_PROBE"))
                     .DELETE().build();
             h2.send(del, java.net.http.HttpResponse.BodyHandlers.ofString());
+
+            // Trigger a briefing preview so we can also verify the §7 path.
+            java.net.http.HttpRequest listReq = java.net.http.HttpRequest.newBuilder()
+                    .uri(URI.create("http://localhost:7070/api/briefings")).GET().build();
+            java.net.http.HttpResponse<String> listResp = h2.send(listReq,
+                    java.net.http.HttpResponse.BodyHandlers.ofString());
+            String body = listResp.body();
+            int idIdx = body.indexOf("\"id\":\"");
+            if (idIdx >= 0) {
+                int from = idIdx + 6;
+                int end = body.indexOf("\"", from);
+                String bid = body.substring(from, end);
+                java.net.http.HttpRequest preview = java.net.http.HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:7070/api/briefings/" + bid + "/preview"))
+                        .POST(java.net.http.HttpRequest.BodyPublishers.noBody()).build();
+                h2.send(preview, java.net.http.HttpResponse.BodyHandlers.ofString());
+            }
         } catch (Exception e) {
             System.err.println("Could not trigger broadcast: " + e.getMessage());
         }
@@ -74,13 +91,15 @@ public final class BrowserWsCheck {
         System.out.println("Received " + received.size() + " messages");
         boolean sawMeshPeers = false;
         boolean sawStampedBroadcast = false;
+        boolean sawBriefing = false;
         for (String raw : received) {
-            String preview = raw.length() > 200 ? raw.substring(0, 200) + "…" : raw;
-            System.out.println(" - " + preview);
+            String previewLine = raw.length() > 200 ? raw.substring(0, 200) + "…" : raw;
+            System.out.println(" - " + previewLine);
             if (raw.contains("\"type\":\"mesh_peers\"")) sawMeshPeers = true;
             if (raw.contains("\"origin_master_id\"") && raw.contains("\"origin_seq\"")) {
                 sawStampedBroadcast = true;
             }
+            if (raw.contains("\"type\":\"briefing\"")) sawBriefing = true;
         }
         if (!sawMeshPeers) {
             System.err.println("FAIL: never saw mesh_peers message");
@@ -90,6 +109,10 @@ public final class BrowserWsCheck {
             System.err.println("FAIL: never saw a broadcast stamped with origin_master_id + origin_seq");
             System.exit(2);
         }
-        System.out.println("OK: mesh_peers + origin-stamped broadcast both seen on /ws.");
+        if (!sawBriefing) {
+            System.err.println("FAIL: never saw a briefing preview broadcast");
+            System.exit(3);
+        }
+        System.out.println("OK: mesh_peers + origin-stamped broadcast + briefing all seen on /ws.");
     }
 }

@@ -813,6 +813,11 @@ function handleWSMessage(msg) {
         case 'system':
             appendChat('system', 'System', msg.text);
             break;
+        case 'briefing':
+            // STRETCH §7 — proactive briefings show up as a system-style chat
+            // entry with a distinct header.
+            appendChat('system', 'Briefing · ' + (msg.name || ''), msg.text || '');
+            break;
         case 'chat_word':
             appendStreamWord(msg.word);
             break;
@@ -3656,6 +3661,201 @@ async function chatGraphBranch(id) {
 
 if (chatGraphRefreshBtn) chatGraphRefreshBtn.addEventListener('click', refreshChatGraph);
 setTimeout(refreshChatGraph, 1700);
+
+// ── Briefings (STRETCH §7) UI ────────────────────────────
+const briefList = document.getElementById('briefList');
+const briefAddBtn = document.getElementById('briefAddBtn');
+const briefRefreshBtn = document.getElementById('briefRefreshBtn');
+const briefEdit = document.getElementById('briefEdit');
+const briefName = document.getElementById('briefName');
+const briefTime = document.getElementById('briefTime');
+const briefTemplate = document.getElementById('briefTemplate');
+const briefDays = document.getElementById('briefDays');
+const briefSaveBtn = document.getElementById('briefSaveBtn');
+const briefCancelBtn = document.getElementById('briefCancelBtn');
+const briefQuietStart = document.getElementById('briefQuietStart');
+const briefQuietEnd = document.getElementById('briefQuietEnd');
+const briefQuietSaveBtn = document.getElementById('briefQuietSaveBtn');
+const briefFeedback = document.getElementById('briefFeedback');
+
+const DAY_NAMES = ['MONDAY','TUESDAY','WEDNESDAY','THURSDAY','FRIDAY','SATURDAY','SUNDAY'];
+const DAY_LABELS = ['M','T','W','T','F','S','S'];
+
+let briefEditingId = null;
+
+function briefShowFeedback(text, kind) {
+    if (!briefFeedback) return;
+    briefFeedback.textContent = text || '';
+    briefFeedback.className = kind === 'error' ? 'setting-feedback error'
+            : kind === 'success' ? 'setting-feedback success' : 'setting-feedback';
+}
+
+function renderBriefDays(selected) {
+    if (!briefDays) return;
+    briefDays.innerHTML = '';
+    DAY_NAMES.forEach((d, i) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'timer-btn play-btn';
+        btn.style.padding = '2px 8px';
+        btn.style.fontSize = '11px';
+        btn.style.opacity = selected.includes(d) ? '1' : '0.4';
+        btn.textContent = DAY_LABELS[i];
+        btn.dataset.day = d;
+        btn.addEventListener('click', () => {
+            const idx = selected.indexOf(d);
+            if (idx >= 0) selected.splice(idx, 1); else selected.push(d);
+            btn.style.opacity = selected.includes(d) ? '1' : '0.4';
+        });
+        briefDays.appendChild(btn);
+    });
+    briefDays.dataset.selected = JSON.stringify(selected);
+}
+
+function getBriefSelectedDays() {
+    if (!briefDays) return [];
+    // Walk children to find which are selected.
+    const out = [];
+    briefDays.querySelectorAll('button[data-day]').forEach(b => {
+        if (b.style.opacity === '1') out.push(b.dataset.day);
+    });
+    return out;
+}
+
+async function refreshBriefings() {
+    if (!briefList) return;
+    try {
+        const r = await fetch(api('/api/briefings'));
+        if (!r.ok) { briefList.innerHTML = `<div class="setting-feedback error">HTTP ${r.status}</div>`; return; }
+        const data = await r.json();
+        if (briefQuietStart && briefQuietStart !== document.activeElement) briefQuietStart.value = data.quietStart || '23:00';
+        if (briefQuietEnd && briefQuietEnd !== document.activeElement) briefQuietEnd.value = data.quietEnd || '07:00';
+        const items = data.briefings || [];
+        if (items.length === 0) {
+            briefList.innerHTML = '<div class="setting-hint" style="margin-top:6px">No briefings yet.</div>';
+            return;
+        }
+        briefList.innerHTML = items.map(b => {
+            const days = (b.days || []).map(d => DAY_LABELS[DAY_NAMES.indexOf(d)] || '?').join('');
+            const enabled = b.enabled ? '✓' : '○';
+            return `
+                <div class="brief-row">
+                    <span class="brief-enabled" data-brief-toggle="${b.id}" title="Click to ${b.enabled ? 'mute' : 'enable'}" style="cursor:pointer">${enabled}</span>
+                    <span class="brief-time">${b.time}</span>
+                    <span class="brief-days">${days || '—'}</span>
+                    <span class="brief-name">${b.name}</span>
+                    <span class="brief-template" title="${(b.template || '').replace(/"/g,'&quot;')}">${abbrevText(b.template, 50)}</span>
+                    <div class="brief-actions">
+                        <button class="timer-btn play-btn" data-brief-preview="${b.id}" style="padding:2px 6px;font-size:11px">PREVIEW</button>
+                        <button class="timer-btn play-btn" data-brief-edit="${b.id}" style="padding:2px 6px;font-size:11px">EDIT</button>
+                        <button class="timer-btn stop-btn" data-brief-delete="${b.id}" style="padding:2px 6px;font-size:11px">DEL</button>
+                    </div>
+                </div>
+            `;
+        }).join('');
+        briefList.querySelectorAll('[data-brief-toggle]').forEach(el => {
+            el.addEventListener('click', async () => {
+                const id = el.dataset.briefToggle;
+                const current = items.find(x => x.id === id);
+                if (!current) return;
+                await fetch(api('/api/briefings/' + encodeURIComponent(id)), {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: !current.enabled })
+                });
+                refreshBriefings();
+            });
+        });
+        briefList.querySelectorAll('button[data-brief-preview]').forEach(b => {
+            b.addEventListener('click', async () => {
+                await fetch(api('/api/briefings/' + encodeURIComponent(b.dataset.briefPreview) + '/preview'), { method: 'POST' });
+                briefShowFeedback('Preview fired — check chat panel.', 'success');
+            });
+        });
+        briefList.querySelectorAll('button[data-brief-edit]').forEach(b => {
+            b.addEventListener('click', () => {
+                const item = items.find(x => x.id === b.dataset.briefEdit);
+                if (!item) return;
+                briefEditingId = item.id;
+                if (briefName) briefName.value = item.name || '';
+                if (briefTime) briefTime.value = item.time || '07:30';
+                if (briefTemplate) briefTemplate.value = item.template || '';
+                renderBriefDays((item.days || []).slice());
+                if (briefEdit) briefEdit.style.display = 'block';
+            });
+        });
+        briefList.querySelectorAll('button[data-brief-delete]').forEach(b => {
+            b.addEventListener('click', async () => {
+                if (!confirm('Delete this briefing?')) return;
+                await fetch(api('/api/briefings/' + encodeURIComponent(b.dataset.briefDelete)), { method: 'DELETE' });
+                refreshBriefings();
+            });
+        });
+    } catch (e) {
+        briefList.innerHTML = `<div class="setting-feedback error">Unreachable</div>`;
+    }
+}
+
+function startBriefEdit() {
+    briefEditingId = null;
+    if (briefName) briefName.value = '';
+    if (briefTime) briefTime.value = '07:30';
+    if (briefTemplate) briefTemplate.value = 'Good morning, {{username}}. It is {{day}} {{date}}. Tasks: {{tasks_today}}.';
+    renderBriefDays(['MONDAY','TUESDAY','WEDNESDAY','THURSDAY','FRIDAY']);
+    if (briefEdit) briefEdit.style.display = 'block';
+}
+
+async function saveBriefing() {
+    const body = {
+        name: briefName ? briefName.value.trim() : 'Briefing',
+        time: briefTime ? briefTime.value.trim() : '07:30',
+        template: briefTemplate ? briefTemplate.value : '',
+        days: getBriefSelectedDays()
+    };
+    try {
+        let r;
+        if (briefEditingId) {
+            r = await fetch(api('/api/briefings/' + encodeURIComponent(briefEditingId)), {
+                method: 'PUT', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            });
+        } else {
+            r = await fetch(api('/api/briefings'), {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            });
+        }
+        if (r.ok) {
+            briefShowFeedback('Saved.', 'success');
+            if (briefEdit) briefEdit.style.display = 'none';
+            refreshBriefings();
+        } else {
+            briefShowFeedback(`Save failed: HTTP ${r.status}`, 'error');
+        }
+    } catch (e) {
+        briefShowFeedback('Save failed: ' + (e.message || e), 'error');
+    }
+}
+
+async function saveBriefQuietHours() {
+    if (!briefQuietStart || !briefQuietEnd) return;
+    try {
+        await fetch(api('/api/briefings/quiet'), {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ start: briefQuietStart.value, end: briefQuietEnd.value })
+        });
+        briefShowFeedback('Quiet hours saved.', 'success');
+    } catch (e) {
+        briefShowFeedback('Save failed: ' + (e.message || e), 'error');
+    }
+}
+
+if (briefRefreshBtn) briefRefreshBtn.addEventListener('click', refreshBriefings);
+if (briefAddBtn) briefAddBtn.addEventListener('click', startBriefEdit);
+if (briefSaveBtn) briefSaveBtn.addEventListener('click', saveBriefing);
+if (briefCancelBtn) briefCancelBtn.addEventListener('click', () => { if (briefEdit) briefEdit.style.display = 'none'; });
+if (briefQuietSaveBtn) briefQuietSaveBtn.addEventListener('click', saveBriefQuietHours);
+setTimeout(refreshBriefings, 1900);
 
 // Phase 4 — mDNS discovery list
 const meshDiscoveredBadge = document.getElementById('meshDiscoveredBadge');

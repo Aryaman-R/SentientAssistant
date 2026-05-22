@@ -60,6 +60,8 @@ public class WebServer {
     private final SetupService setup;
     private final com.sentient.mesh.MeshService mesh;
     private final com.sentient.service.ChatGraphStore chatGraph;
+    private final com.sentient.service.EventLog eventLog;
+    private final com.sentient.service.BriefingService briefings;
     private Listener listener;
 
     // Active WebSocket clients
@@ -104,6 +106,9 @@ public class WebServer {
                 new com.sentient.mesh.PeerRegistry());
         // STRETCH §14: Conversation DAG. Per-master, never replicates.
         this.chatGraph = new com.sentient.service.ChatGraphStore();
+        // STRETCH §7: event log + scheduled briefings. Per-master, never replicates.
+        this.eventLog = new com.sentient.service.EventLog();
+        this.briefings = new com.sentient.service.BriefingService(this::broadcast);
 
         this.app = Javalin.create(config -> {
             config.staticFiles.add("/web", Location.CLASSPATH);
@@ -150,6 +155,9 @@ public class WebServer {
             System.err.println("[WebServer] mDNS discovery setup failed: " + e.getMessage());
         }
 
+        // STRETCH §7: kick the briefing scheduler.
+        briefings.start();
+
         // Open browser automatically
         try {
             String os = System.getProperty("os.name").toLowerCase();
@@ -170,6 +178,7 @@ public class WebServer {
             try { mesh.discovery().stop(); } catch (Exception ignored) {}
         }
         mesh.stopMaintenance();
+        briefings.stop();
         app.stop();
     }
 
@@ -2475,6 +2484,76 @@ public class WebServer {
             ctx.contentType("application/json");
         });
 
+        // ── Briefings (STRETCH §7) Endpoints ────────────────
+        app.get("/api/briefings", ctx -> {
+            JsonObject out = new JsonObject();
+            JsonArray arr = new JsonArray();
+            for (com.sentient.service.BriefingService.Briefing b : briefings.list()) {
+                arr.add(b.toJson());
+            }
+            out.add("briefings", arr);
+            out.addProperty("quietStart", briefings.quietStart());
+            out.addProperty("quietEnd", briefings.quietEnd());
+            ctx.result(out.toString()); ctx.contentType("application/json");
+        });
+        app.post("/api/briefings", ctx -> {
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            String name = getStr(body, "name", "Briefing");
+            String time = getStr(body, "time", "07:30");
+            String template = getStr(body, "template", "Hello {{username}}.");
+            java.util.Set<java.time.DayOfWeek> days = new java.util.LinkedHashSet<>();
+            if (body.has("days") && body.get("days").isJsonArray()) {
+                for (var el : body.getAsJsonArray("days")) {
+                    try { days.add(java.time.DayOfWeek.valueOf(el.getAsString().toUpperCase())); }
+                    catch (Exception ignored) {}
+                }
+            }
+            com.sentient.service.BriefingService.Briefing b = briefings.add(name, time, days, template);
+            ctx.status(201).result(b.toJson().toString()); ctx.contentType("application/json");
+        });
+        app.put("/api/briefings/{id}", ctx -> {
+            String id = ctx.pathParam("id");
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            java.util.Set<java.time.DayOfWeek> days = null;
+            if (body.has("days") && body.get("days").isJsonArray()) {
+                days = new java.util.LinkedHashSet<>();
+                for (var el : body.getAsJsonArray("days")) {
+                    try { days.add(java.time.DayOfWeek.valueOf(el.getAsString().toUpperCase())); }
+                    catch (Exception ignored) {}
+                }
+            }
+            boolean ok = briefings.update(id,
+                    body.has("name") ? body.get("name").getAsString() : null,
+                    body.has("time") ? body.get("time").getAsString() : null,
+                    days,
+                    body.has("template") ? body.get("template").getAsString() : null,
+                    body.has("enabled") ? body.get("enabled").getAsBoolean() : null);
+            ctx.status(ok ? 200 : 404).result("{\"success\":" + ok + "}");
+            ctx.contentType("application/json");
+        });
+        app.delete("/api/briefings/{id}", ctx -> {
+            String id = ctx.pathParam("id");
+            boolean ok = briefings.remove(id);
+            ctx.status(ok ? 200 : 404).result("{\"success\":" + ok + "}");
+            ctx.contentType("application/json");
+        });
+        app.post("/api/briefings/{id}/preview", ctx -> {
+            String id = ctx.pathParam("id");
+            boolean ok = briefings.firePreview(id);
+            ctx.status(ok ? 200 : 404).result("{\"success\":" + ok + "}");
+            ctx.contentType("application/json");
+        });
+        app.put("/api/briefings/quiet", ctx -> {
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            briefings.setQuietHours(getStr(body, "start", "23:00"), getStr(body, "end", "07:00"));
+            ctx.result("{\"success\":true,\"start\":\"" + briefings.quietStart()
+                    + "\",\"end\":\"" + briefings.quietEnd() + "\"}");
+            ctx.contentType("application/json");
+        });
+
         // ── Chat-graph (STRETCH §14) Endpoints ──────────────
         // List every node (small responses; we don't paginate yet — this
         // file is one user's lifetime of chat, small enough to fit).
@@ -2699,6 +2778,14 @@ public class WebServer {
         }
         if (msg != null && !msg.has("origin_seq")) {
             msg.addProperty("origin_seq", broadcastSeq.incrementAndGet());
+        }
+        // STRETCH §7: record everything to the durable event log so the
+        // briefing engine has a training corpus.
+        if (msg != null && msg.has("type") && eventLog != null) {
+            try {
+                String t = msg.get("type").getAsString();
+                eventLog.log(t, msg);
+            } catch (Exception ignored) {}
         }
         String json = msg.toString();
         clients.removeIf(ctx -> {

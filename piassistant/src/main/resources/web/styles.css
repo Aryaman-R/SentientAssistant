@@ -2971,6 +2971,34 @@ body {
     border: 1px solid var(--border-dark);
     border-radius: 6px;
 }
+
+/* ── Briefings (STRETCH §7) ─────────────────────────── */
+.brief-list { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+.brief-row {
+    display: grid;
+    grid-template-columns: 22px 56px 70px 130px 1fr auto;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 10px;
+    background: var(--bg-item);
+    border: 1px solid var(--border-dark);
+    border-radius: 5px;
+    font-size: 12px;
+}
+.brief-enabled { color: var(--accent-green); font-weight: 700; text-align: center; }
+.brief-time { font-family: ui-monospace, Menlo, monospace; color: var(--accent-blue); }
+.brief-days { font-family: ui-monospace, Menlo, monospace; color: var(--text-secondary); letter-spacing: 2px; font-size: 11px; }
+.brief-name { color: var(--text-primary); font-weight: 600; }
+.brief-template { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-style: italic; }
+.brief-actions { display: flex; gap: 4px; }
+.brief-edit {
+    margin-top: 10px;
+    padding: 12px;
+    background: var(--bg-item);
+    border: 1px solid var(--border-dark);
+    border-radius: 6px;
+    display: flex; flex-direction: column; gap: 8px;
+}
 .mesh-phrase-text {
     font-family: ui-monospace, Menlo, monospace;
     font-size: 18px;
