@@ -1,6 +1,7 @@
 package com.sentient;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.sentient.service.AuthService;
 import com.sentient.service.AutomationService;
@@ -289,6 +290,30 @@ public class WebServer {
                 }
                 clients.add(ctx);
                 System.out.println("[WS] Client connected: " + ctx.sessionId());
+                // Phase 3 failover seed: tell the browser about us + every
+                // paired peer so it can fall back when this master goes down.
+                try {
+                    JsonObject meshHello = new JsonObject();
+                    meshHello.addProperty("type", "mesh_peers");
+                    meshHello.addProperty("self", mesh.masterId());
+                    JsonArray peers = new JsonArray();
+                    // Always include self as the first peer so the browser has a
+                    // canonical record of who it's bound to.
+                    JsonObject selfPeer = new JsonObject();
+                    selfPeer.addProperty("masterId", mesh.masterId());
+                    selfPeer.addProperty("url", "");
+                    selfPeer.addProperty("isSelf", true);
+                    peers.add(selfPeer);
+                    for (com.sentient.mesh.PeerRegistry.Peer p : mesh.registry().sortedByMasterId()) {
+                        JsonObject pj = p.toPublicJson();
+                        pj.addProperty("isSelf", false);
+                        peers.add(pj);
+                    }
+                    meshHello.add("peers", peers);
+                    ctx.send(meshHello.toString());
+                } catch (Exception e) {
+                    System.err.println("[WS] Failed to send mesh_peers hello: " + e.getMessage());
+                }
             });
 
             ws.onClose(ctx -> {

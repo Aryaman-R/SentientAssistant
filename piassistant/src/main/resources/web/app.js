@@ -286,6 +286,86 @@ function getMasterHttpBase() {
 // fetch('/api/...') whenever the master server may live on a different host.
 window.api = function api(path) { return getMasterHttpBase() + path; };
 
+// ── Mesh failover state (STRETCH §9 Phase 3) ─────────────
+// Cached list of paired peers (last-known mesh_peers payload). Used by the
+// failover walker when the current master keeps refusing connections.
+const MESH_PEERS_KEY = 'sentient_meshPeers';
+const MESH_BOUND_KEY = 'sentient_boundMaster';
+let consecutiveFailures = 0;
+/** LRU-ish dedup for incoming WS messages keyed by `${origin_master_id}:${origin_seq}`. */
+const seenBroadcasts = new Map();
+const SEEN_MAX = 512;
+
+function loadCachedPeers() {
+    try { return JSON.parse(localStorage.getItem(MESH_PEERS_KEY) || '[]'); }
+    catch { return []; }
+}
+function storeCachedPeers(arr) {
+    try { localStorage.setItem(MESH_PEERS_KEY, JSON.stringify(arr || [])); } catch {}
+}
+function setBoundMaster(id) {
+    try {
+        if (id) localStorage.setItem(MESH_BOUND_KEY, id);
+        else localStorage.removeItem(MESH_BOUND_KEY);
+    } catch {}
+    updateBoundMasterBadge(id);
+}
+function getBoundMaster() {
+    try { return localStorage.getItem(MESH_BOUND_KEY) || ''; } catch { return ''; }
+}
+
+function updateBoundMasterBadge(masterId) {
+    const el = document.getElementById('boundMasterBadge');
+    if (!el) return;
+    if (!masterId) { el.style.display = 'none'; return; }
+    el.style.display = '';
+    const short = masterId.length > 12
+        ? `${masterId.slice(0, 8)}…${masterId.slice(-4)}`
+        : masterId;
+    el.textContent = short;
+    el.title = `Bound to master ${masterId}`;
+}
+
+function isDuplicateBroadcast(msg) {
+    if (!msg || !msg.origin_master_id || msg.origin_seq == null) return false;
+    const key = `${msg.origin_master_id}:${msg.origin_seq}`;
+    if (seenBroadcasts.has(key)) return true;
+    seenBroadcasts.set(key, Date.now());
+    if (seenBroadcasts.size > SEEN_MAX) {
+        // Drop oldest entries (Map iteration is insertion-ordered).
+        const drop = seenBroadcasts.size - SEEN_MAX;
+        let i = 0;
+        for (const k of seenBroadcasts.keys()) {
+            if (i++ >= drop) break;
+            seenBroadcasts.delete(k);
+        }
+    }
+    return false;
+}
+
+/**
+ * Pick the next master to try when the currently-pinned one keeps refusing.
+ * Walks the cached peer list, skipping the host we just failed on, and pins
+ * the survivor to `sentient_masterHost`. Returns true if we changed master,
+ * false if no better option was available.
+ */
+function rotateToNextPeer() {
+    const peers = loadCachedPeers();
+    if (!peers.length) return false;
+    const currentHost = getMasterHost();
+    // Find a peer whose URL has a host portion that's NOT the one we just failed.
+    for (const p of peers) {
+        if (p.isSelf) continue;             // self entry has no remote URL
+        if (!p.url) continue;
+        const u = p.url.replace(/^wss?:\/\//, '').replace(/\/.*$/, '');
+        if (!u || u === currentHost) continue;
+        console.log('[mesh] failover: rotating from', currentHost, '→', u);
+        try { localStorage.setItem('sentient_masterHost', u); } catch {}
+        return true;
+    }
+    return false;
+}
+
 function connectWS() {
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const tok = (typeof getSentientToken === 'function') ? getSentientToken() : '';
@@ -295,11 +375,12 @@ function connectWS() {
     ws.onopen = () => {
         console.log('[WS] Connected');
         setConnectionStatus(true);
+        consecutiveFailures = 0;
 
         ws.send(JSON.stringify({ type: 'init', sessionId: tabSessionId }));
         // Announce this device so other clients can target it for screen capture / control.
         try { registerDevice(); } catch (e) { console.warn('[devices] register failed', e); }
-        
+
         // Keep-alive for Tailscale Funnel / Proxies
         if (ws.pingInterval) clearInterval(ws.pingInterval);
         ws.pingInterval = setInterval(() => {
@@ -312,10 +393,17 @@ function connectWS() {
     ws.onclose = () => {
         console.log('[WS] Disconnected');
         setConnectionStatus(false);
+        consecutiveFailures++;
         if (ws.pingInterval) clearInterval(ws.pingInterval);
         if (reconnectTimer) clearTimeout(reconnectTimer);
-        // Auto-reconnect
-        reconnectTimer = setTimeout(connectWS, 3000);
+        // Phase 3 failover: after two consecutive failures, try the next peer.
+        if (consecutiveFailures >= 2) {
+            if (rotateToNextPeer()) {
+                consecutiveFailures = 0;
+            }
+        }
+        // Auto-reconnect — slightly faster after a failover so the UI feels alive.
+        reconnectTimer = setTimeout(connectWS, consecutiveFailures > 1 ? 1500 : 3000);
     };
 
     ws.onerror = (e) => {
@@ -324,6 +412,17 @@ function connectWS() {
 
     ws.onmessage = (event) => {
         const msg = JSON.parse(event.data);
+        // Special-case the Phase 3 peer-list payload before going through
+        // dedup (it's idempotent + cheap to apply twice).
+        if (msg && msg.type === 'mesh_peers') {
+            if (Array.isArray(msg.peers)) storeCachedPeers(msg.peers);
+            if (msg.self) setBoundMaster(msg.self);
+            return;
+        }
+        if (isDuplicateBroadcast(msg)) {
+            console.debug('[WS] dedup', msg.origin_master_id, msg.origin_seq, msg.type);
+            return;
+        }
         handleWSMessage(msg);
     };
 }
