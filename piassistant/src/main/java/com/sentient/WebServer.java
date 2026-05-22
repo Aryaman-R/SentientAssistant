@@ -63,6 +63,7 @@ public class WebServer {
     private final com.sentient.service.EventLog eventLog;
     private final com.sentient.service.BriefingService briefings;
     private final com.sentient.service.HomeAssistantService homeAssistant;
+    private final com.sentient.service.FlashcardService cards;
     private Listener listener;
 
     // Active WebSocket clients
@@ -112,6 +113,8 @@ public class WebServer {
         this.briefings = new com.sentient.service.BriefingService(this::broadcast);
         // STRETCH §8: optional Home Assistant integration.
         this.homeAssistant = new com.sentient.service.HomeAssistantService();
+        // STRETCH §12: spaced-repetition flashcards.
+        this.cards = new com.sentient.service.FlashcardService();
 
         this.app = Javalin.create(config -> {
             config.staticFiles.add("/web", Location.CLASSPATH);
@@ -2524,6 +2527,67 @@ public class WebServer {
             out.addProperty("success", removed);
             ctx.status(removed ? 200 : 404).result(out.toString());
             ctx.contentType("application/json");
+        });
+
+        // ── Flashcards (STRETCH §12) Endpoints ──────────────
+        app.get("/api/cards", ctx -> {
+            JsonObject out = new JsonObject();
+            JsonArray arr = new JsonArray();
+            for (com.sentient.service.FlashcardService.Card c : cards.all()) arr.add(c.toJson());
+            out.add("cards", arr);
+            for (java.util.Map.Entry<String, Object> e : cards.diagnostics().entrySet()) {
+                Object v = e.getValue();
+                if (v instanceof Number n) out.addProperty(e.getKey(), n);
+                else out.addProperty(e.getKey(), v == null ? "" : v.toString());
+            }
+            ctx.result(out.toString()); ctx.contentType("application/json");
+        });
+        app.get("/api/cards/due", ctx -> {
+            JsonObject out = new JsonObject();
+            JsonArray arr = new JsonArray();
+            for (com.sentient.service.FlashcardService.Card c : cards.dueToday()) arr.add(c.toJson());
+            out.add("cards", arr);
+            out.addProperty("count", arr.size());
+            ctx.result(out.toString()); ctx.contentType("application/json");
+        });
+        app.get("/api/cards/decks", ctx -> {
+            JsonObject out = new JsonObject();
+            JsonArray arr = new JsonArray();
+            for (String d : cards.deckNames()) arr.add(d);
+            out.add("decks", arr);
+            ctx.result(out.toString()); ctx.contentType("application/json");
+        });
+        app.post("/api/cards", ctx -> {
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            String front = getStr(body, "front", "").trim();
+            String back = getStr(body, "back", "").trim();
+            String deck = getStr(body, "deck", "default");
+            String source = getStr(body, "source", "");
+            if (front.isEmpty() || back.isEmpty()) {
+                ctx.status(400).result("{\"error\":\"front and back required\"}");
+                return;
+            }
+            com.sentient.service.FlashcardService.Card c = cards.add(front, back, deck, source);
+            ctx.status(201).result(c.toJson().toString());
+            ctx.contentType("application/json");
+        });
+        app.delete("/api/cards/{id}", ctx -> {
+            boolean ok = cards.remove(ctx.pathParam("id"));
+            ctx.status(ok ? 200 : 404).result("{\"success\":" + ok + "}");
+            ctx.contentType("application/json");
+        });
+        app.post("/api/cards/{id}/review", ctx -> {
+            String id = ctx.pathParam("id");
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            int quality = body.has("quality") ? body.get("quality").getAsInt() : 3;
+            com.sentient.service.FlashcardService.Card c = cards.review(id, quality);
+            if (c == null) {
+                ctx.status(404).result("{\"error\":\"unknown card\"}");
+                return;
+            }
+            ctx.result(c.toJson().toString()); ctx.contentType("application/json");
         });
 
         // ── Home Assistant (STRETCH §8) Endpoints ───────────

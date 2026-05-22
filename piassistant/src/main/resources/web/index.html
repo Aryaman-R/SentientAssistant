@@ -734,6 +734,56 @@
                     <div class="setting-feedback" id="meshFeedback"></div>
                 </div>
 
+                <!-- ── Cognitive coach (STRETCH §12) ── -->
+                <div class="settings-group" id="settingsCards">
+                    <div class="panel-sub-header">LEARN · FLASHCARDS (SM-2)</div>
+                    <div class="setting-hint">
+                        STRETCH §12. Add Q/A flashcards; the SM-2 spaced-repetition algorithm
+                        schedules them. Click <strong>REVIEW</strong> to grade each due card
+                        (Again / Hard / Good / Easy). Cards never replicate over the mesh —
+                        review state is per-device on purpose.
+                    </div>
+                    <div class="setting-status-row">
+                        <span class="setting-label">Total cards</span>
+                        <span class="setting-status" id="cardsTotalBadge">…</span>
+                        <span class="setting-label" style="margin-left:14px">Due today</span>
+                        <span class="setting-status" id="cardsDueBadge">…</span>
+                        <button class="timer-btn play-btn" id="cardsReviewBtn" style="margin-left:auto">REVIEW DUE</button>
+                        <button class="timer-btn play-btn" id="cardsRefreshBtn">↻</button>
+                    </div>
+
+                    <!-- Add a card -->
+                    <div class="card-add">
+                        <div class="setting-status-row">
+                            <span class="setting-label">Deck</span>
+                            <input type="text" id="cardsAddDeck" placeholder="default"
+                                   style="width:140px;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 6px;font-family:monospace">
+                            <span class="setting-label" style="margin-left:14px">Front (question)</span>
+                            <input type="text" id="cardsAddFront" placeholder="What is…"
+                                   style="flex:1;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 6px">
+                        </div>
+                        <div class="setting-status-row" style="align-items:flex-start">
+                            <span class="setting-label">Back (answer)</span>
+                            <textarea id="cardsAddBack" rows="2"
+                                      style="flex:1;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:6px;font-family:monospace;resize:vertical"
+                                      placeholder="The answer."></textarea>
+                            <button class="timer-btn play-btn" id="cardsAddBtn" style="height:fit-content;margin-top:4px">ADD CARD</button>
+                        </div>
+                    </div>
+
+                    <!-- Review surface — shown after REVIEW DUE -->
+                    <div class="card-review" id="cardsReviewPanel" style="display:none">
+                        <div class="card-review-meta" id="cardsReviewMeta">…</div>
+                        <div class="card-review-face" id="cardsReviewFace">…</div>
+                        <div class="card-review-controls" id="cardsReviewControls">
+                            <button class="timer-btn play-btn" id="cardsReviewFlipBtn">FLIP</button>
+                        </div>
+                    </div>
+
+                    <div class="card-list" id="cardsList"></div>
+                    <div class="setting-feedback" id="cardsFeedback"></div>
+                </div>
+
                 <!-- ── Smart Home / Home Assistant (STRETCH §8) ── -->
                 <div class="settings-group" id="settingsHomeAssistant">
                     <div class="panel-sub-header">SMART HOME · HOME ASSISTANT</div>

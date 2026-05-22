@@ -3017,6 +3017,47 @@ body {
 .ha-device-entity { color: var(--text-secondary); font-family: ui-monospace, Menlo, monospace; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ha-device-state { color: var(--accent-green); font-family: ui-monospace, Menlo, monospace; font-size: 10px; }
 .ha-device-actions { display: flex; gap: 3px; }
+
+/* ── Flashcards (STRETCH §12) ────────────────────────── */
+.card-add { margin-top: 10px; padding: 12px; background: var(--bg-item); border: 1px solid var(--border-dark); border-radius: 6px; display: flex; flex-direction: column; gap: 8px; }
+.card-review {
+    margin-top: 14px;
+    padding: 20px;
+    background: var(--bg-item);
+    border: 2px solid var(--accent-blue);
+    border-radius: 8px;
+    display: flex; flex-direction: column; gap: 14px;
+    align-items: center;
+}
+.card-review-meta { color: var(--text-secondary); font-size: 11px; }
+.card-review-face {
+    width: 100%; min-height: 80px;
+    padding: 24px;
+    background: var(--bg-base);
+    border: 1px dashed var(--accent-green);
+    border-radius: 6px;
+    font-size: 18px;
+    text-align: center;
+    white-space: pre-wrap;
+    color: var(--text-primary);
+}
+.card-review-controls { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+.card-list { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; max-height: 360px; overflow-y: auto; }
+.card-row {
+    display: grid;
+    grid-template-columns: 100px 1.4fr 1.4fr 100px 130px auto;
+    gap: 8px; align-items: center;
+    padding: 6px 10px;
+    font-size: 11px;
+    background: var(--bg-item);
+    border: 1px solid var(--border-dark);
+    border-radius: 4px;
+}
+.card-deck { color: var(--accent-blue); font-weight: 600; }
+.card-front { color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-back { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-due { color: var(--accent-green); font-family: ui-monospace, Menlo, monospace; font-size: 10px; }
+.card-meta { color: var(--text-muted); font-family: ui-monospace, Menlo, monospace; font-size: 10px; }
 .mesh-phrase-text {
     font-family: ui-monospace, Menlo, monospace;
     font-size: 18px;

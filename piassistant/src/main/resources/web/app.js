@@ -3986,6 +3986,177 @@ if (haClearBtn) haClearBtn.addEventListener('click', async () => {
 });
 setTimeout(refreshHaConfig, 2000);
 
+// ── Flashcards (STRETCH §12) UI ──────────────────────────
+const cardsTotalBadge = document.getElementById('cardsTotalBadge');
+const cardsDueBadge = document.getElementById('cardsDueBadge');
+const cardsRefreshBtn = document.getElementById('cardsRefreshBtn');
+const cardsReviewBtn = document.getElementById('cardsReviewBtn');
+const cardsAddDeck = document.getElementById('cardsAddDeck');
+const cardsAddFront = document.getElementById('cardsAddFront');
+const cardsAddBack = document.getElementById('cardsAddBack');
+const cardsAddBtn = document.getElementById('cardsAddBtn');
+const cardsList = document.getElementById('cardsList');
+const cardsFeedback = document.getElementById('cardsFeedback');
+const cardsReviewPanel = document.getElementById('cardsReviewPanel');
+const cardsReviewFace = document.getElementById('cardsReviewFace');
+const cardsReviewMeta = document.getElementById('cardsReviewMeta');
+const cardsReviewControls = document.getElementById('cardsReviewControls');
+const cardsReviewFlipBtn = document.getElementById('cardsReviewFlipBtn');
+
+let cardsReviewQueue = [];
+let cardsReviewCurrent = null;
+let cardsReviewShowingBack = false;
+
+function cardsShowFeedback(text, kind) {
+    if (!cardsFeedback) return;
+    cardsFeedback.textContent = text || '';
+    cardsFeedback.className = kind === 'error' ? 'setting-feedback error'
+            : kind === 'success' ? 'setting-feedback success' : 'setting-feedback';
+}
+
+async function refreshCards() {
+    if (!cardsList) return;
+    try {
+        const r = await fetch(api('/api/cards'));
+        if (!r.ok) { cardsList.innerHTML = ''; return; }
+        const data = await r.json();
+        if (cardsTotalBadge) cardsTotalBadge.textContent = String(data.totalCards || 0);
+        if (cardsDueBadge) cardsDueBadge.textContent = String(data.dueToday || 0);
+        const list = data.cards || [];
+        if (list.length === 0) {
+            cardsList.innerHTML = '<div class="setting-hint" style="margin-top:6px">No cards yet — add one above.</div>';
+            return;
+        }
+        cardsList.innerHTML = list.slice(0, 100).map(c => {
+            return `
+                <div class="card-row">
+                    <span class="card-deck">${c.deck || 'default'}</span>
+                    <span class="card-front" title="${(c.front || '').replace(/"/g,'&quot;')}">${abbrevText(c.front, 60)}</span>
+                    <span class="card-back" title="${(c.back || '').replace(/"/g,'&quot;')}">${abbrevText(c.back, 60)}</span>
+                    <span class="card-due">due ${c.dueDate || '—'}</span>
+                    <span class="card-meta">int=${c.interval} ease=${(c.ease || 0).toFixed(2)}</span>
+                    <button class="timer-btn stop-btn" data-card-del="${c.id}" style="padding:2px 6px;font-size:10px">DEL</button>
+                </div>
+            `;
+        }).join('');
+        cardsList.querySelectorAll('button[data-card-del]').forEach(b => {
+            b.addEventListener('click', async () => {
+                await fetch(api('/api/cards/' + encodeURIComponent(b.dataset.cardDel)), { method: 'DELETE' });
+                refreshCards();
+            });
+        });
+    } catch (e) {
+        cardsShowFeedback('Card list error: ' + (e.message || e), 'error');
+    }
+}
+
+async function addCard() {
+    if (!cardsAddFront || !cardsAddBack) return;
+    const body = {
+        deck: (cardsAddDeck && cardsAddDeck.value.trim()) || 'default',
+        front: cardsAddFront.value.trim(),
+        back: cardsAddBack.value.trim()
+    };
+    if (!body.front || !body.back) {
+        cardsShowFeedback('Front and back required.', 'error');
+        return;
+    }
+    try {
+        const r = await fetch(api('/api/cards'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+        if (r.ok) {
+            cardsShowFeedback('Card added.', 'success');
+            if (cardsAddFront) cardsAddFront.value = '';
+            if (cardsAddBack) cardsAddBack.value = '';
+            refreshCards();
+        } else {
+            cardsShowFeedback(`Add failed: HTTP ${r.status}`, 'error');
+        }
+    } catch (e) {
+        cardsShowFeedback('Add failed: ' + (e.message || e), 'error');
+    }
+}
+
+async function startReview() {
+    try {
+        const r = await fetch(api('/api/cards/due'));
+        if (!r.ok) { cardsShowFeedback(`Due list HTTP ${r.status}`, 'error'); return; }
+        const data = await r.json();
+        cardsReviewQueue = data.cards || [];
+        if (cardsReviewQueue.length === 0) {
+            cardsShowFeedback('Nothing due today — come back tomorrow.', 'success');
+            return;
+        }
+        if (cardsReviewPanel) cardsReviewPanel.style.display = 'block';
+        showNextCard();
+    } catch (e) {
+        cardsShowFeedback('Review start failed: ' + (e.message || e), 'error');
+    }
+}
+
+function showNextCard() {
+    if (cardsReviewQueue.length === 0) {
+        cardsReviewCurrent = null;
+        if (cardsReviewPanel) cardsReviewPanel.style.display = 'none';
+        cardsShowFeedback('Review complete — well done!', 'success');
+        refreshCards();
+        return;
+    }
+    cardsReviewCurrent = cardsReviewQueue.shift();
+    cardsReviewShowingBack = false;
+    if (cardsReviewMeta) cardsReviewMeta.textContent =
+        `${cardsReviewCurrent.deck} · ${cardsReviewQueue.length} more after this`;
+    if (cardsReviewFace) cardsReviewFace.textContent = cardsReviewCurrent.front;
+    renderReviewControls();
+}
+
+function renderReviewControls() {
+    if (!cardsReviewControls) return;
+    if (!cardsReviewShowingBack) {
+        cardsReviewControls.innerHTML = '<button class="timer-btn play-btn" id="cardsReviewFlipBtn">FLIP</button>';
+        const fb = document.getElementById('cardsReviewFlipBtn');
+        if (fb) fb.addEventListener('click', flipCard);
+    } else {
+        cardsReviewControls.innerHTML = `
+            <button class="timer-btn stop-btn" data-q="0">AGAIN (0)</button>
+            <button class="timer-btn play-btn" data-q="3">HARD (3)</button>
+            <button class="timer-btn play-btn" data-q="4">GOOD (4)</button>
+            <button class="timer-btn play-btn" data-q="5">EASY (5)</button>
+        `;
+        cardsReviewControls.querySelectorAll('button[data-q]').forEach(b => {
+            b.addEventListener('click', () => gradeCurrent(parseInt(b.dataset.q, 10)));
+        });
+    }
+}
+
+function flipCard() {
+    if (!cardsReviewCurrent) return;
+    cardsReviewShowingBack = true;
+    if (cardsReviewFace) cardsReviewFace.textContent = cardsReviewCurrent.back;
+    renderReviewControls();
+}
+
+async function gradeCurrent(quality) {
+    if (!cardsReviewCurrent) return;
+    try {
+        await fetch(api('/api/cards/' + encodeURIComponent(cardsReviewCurrent.id) + '/review'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ quality })
+        });
+    } catch (e) {
+        cardsShowFeedback('Grade failed: ' + (e.message || e), 'error');
+    }
+    showNextCard();
+}
+
+if (cardsRefreshBtn) cardsRefreshBtn.addEventListener('click', refreshCards);
+if (cardsAddBtn) cardsAddBtn.addEventListener('click', addCard);
+if (cardsReviewBtn) cardsReviewBtn.addEventListener('click', startReview);
+if (cardsReviewFlipBtn) cardsReviewFlipBtn.addEventListener('click', flipCard);
+setTimeout(refreshCards, 2200);
+
 // Phase 4 — mDNS discovery list
 const meshDiscoveredBadge = document.getElementById('meshDiscoveredBadge');
 const meshDiscoveredList = document.getElementById('meshDiscoveredList');
