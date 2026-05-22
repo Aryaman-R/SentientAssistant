@@ -3251,6 +3251,15 @@ const meshPeersBadge = document.getElementById('meshPeersBadge');
 const meshPeerList = document.getElementById('meshPeerList');
 const meshRefreshBtn = document.getElementById('meshRefreshBtn');
 const meshPairBtn = document.getElementById('meshPairBtn');
+const meshGenPhraseBtn = document.getElementById('meshGenPhraseBtn');
+const meshPhrasePanel = document.getElementById('meshPhrasePanel');
+const meshPhraseText = document.getElementById('meshPhraseText');
+const meshPhraseCountdown = document.getElementById('meshPhraseCountdown');
+const meshPairPanel = document.getElementById('meshPairPanel');
+const meshPairHost = document.getElementById('meshPairHost');
+const meshPairPhrase = document.getElementById('meshPairPhrase');
+const meshPairSubmitBtn = document.getElementById('meshPairSubmitBtn');
+const meshPairCancelBtn = document.getElementById('meshPairCancelBtn');
 const meshFeedback = document.getElementById('meshFeedback');
 
 function abbrevId(id) {
@@ -3286,18 +3295,34 @@ async function refreshMeshInfo() {
             const orset = data.state.orset_paths != null ? data.state.orset_paths : '?';
             meshStateBadge.textContent = `${lww} LWW · ${orset} OR-Set`;
         }
-        if (meshPeersBadge) meshPeersBadge.textContent = String(data.peerCount || 0);
+        if (meshPeersBadge) {
+            const total = data.peerCount || 0;
+            const connected = data.connectedCount || 0;
+            meshPeersBadge.textContent = total > 0
+                ? `${total} (${connected} live)`
+                : String(total);
+        }
         if (meshPeerList) {
             if (!data.peers || data.peers.length === 0) {
                 meshPeerList.innerHTML = '<div class="setting-hint" style="margin-top:6px">No paired peers yet.</div>';
             } else {
-                meshPeerList.innerHTML = data.peers.map(p => `
-                    <div class="mesh-peer-row">
-                        <span class="mesh-peer-id" title="${p.masterId}">${abbrevId(p.masterId)}</span>
-                        <span class="mesh-peer-url">${p.url || '(no url)'}</span>
-                        <span class="mesh-peer-meta">key: ${p.hasKey ? '✓' : '—'}</span>
-                    </div>
-                `).join('');
+                meshPeerList.innerHTML = data.peers.map(p => {
+                    const liveDot = p.connected
+                        ? '<span class="mesh-peer-meta" style="color:var(--accent-green)">● live</span>'
+                        : '<span class="mesh-peer-meta" style="color:var(--text-secondary)">○ offline</span>';
+                    return `
+                        <div class="mesh-peer-row">
+                            <span class="mesh-peer-id" title="${p.masterId}">${abbrevId(p.masterId)}</span>
+                            <span class="mesh-peer-url">${p.url || '(no url)'}</span>
+                            ${liveDot}
+                            <button class="timer-btn stop-btn" data-mesh-unpair="${p.masterId}"
+                                    style="margin-left:auto;padding:2px 8px;font-size:11px">UNPAIR</button>
+                        </div>
+                    `;
+                }).join('');
+                meshPeerList.querySelectorAll('button[data-mesh-unpair]').forEach(btn => {
+                    btn.addEventListener('click', () => meshUnpair(btn.dataset.meshUnpair));
+                });
             }
         }
     } catch (e) {
@@ -3305,13 +3330,117 @@ async function refreshMeshInfo() {
     }
 }
 
-if (meshRefreshBtn) meshRefreshBtn.addEventListener('click', refreshMeshInfo);
-if (meshPairBtn) meshPairBtn.addEventListener('click', () => {
+function showMeshFeedback(text, kind) {
     if (!meshFeedback) return;
-    meshFeedback.className = 'setting-feedback';
-    meshFeedback.textContent = 'Pairing arrives in Phase 2 — the peer-list backbone is wired today; ' +
-            'the sync protocol + handshake land in the next branch. See MESH_PLAN.md.';
-});
+    meshFeedback.textContent = text;
+    meshFeedback.className = kind === 'error'
+        ? 'setting-feedback error'
+        : kind === 'success'
+            ? 'setting-feedback success'
+            : 'setting-feedback';
+}
+
+let meshPhraseCountdownTimer = null;
+function startPhraseCountdown(expiresMs) {
+    if (meshPhraseCountdownTimer) clearInterval(meshPhraseCountdownTimer);
+    const update = () => {
+        const remaining = Math.max(0, Math.round((expiresMs - Date.now()) / 1000));
+        if (meshPhraseCountdown) meshPhraseCountdown.textContent = remaining;
+        if (remaining <= 0) {
+            clearInterval(meshPhraseCountdownTimer);
+            meshPhraseCountdownTimer = null;
+            if (meshPhrasePanel) meshPhrasePanel.style.display = 'none';
+            showMeshFeedback('Pairing phrase expired. Click GENERATE PAIRING PHRASE again.', 'error');
+        }
+    };
+    update();
+    meshPhraseCountdownTimer = setInterval(update, 1000);
+}
+
+async function meshGeneratePhrase() {
+    showMeshFeedback('Generating…', '');
+    try {
+        const r = await fetch(api('/api/mesh/pair/start'), { method: 'POST' });
+        if (!r.ok) {
+            showMeshFeedback(`Failed: HTTP ${r.status}`, 'error');
+            return;
+        }
+        const data = await r.json();
+        if (meshPhraseText) meshPhraseText.textContent = data.phrase;
+        if (meshPhrasePanel) meshPhrasePanel.style.display = 'block';
+        startPhraseCountdown(data.expiresMs);
+        showMeshFeedback('Phrase generated — share it with the other master within 60 s.', 'success');
+    } catch (e) {
+        showMeshFeedback('Network error: ' + (e.message || e), 'error');
+    }
+}
+
+function showPairForm() {
+    if (meshPairPanel) meshPairPanel.style.display = 'block';
+    if (meshPairHost) meshPairHost.focus();
+    showMeshFeedback('', '');
+}
+
+function hidePairForm() {
+    if (meshPairPanel) meshPairPanel.style.display = 'none';
+    if (meshPairHost) meshPairHost.value = '';
+    if (meshPairPhrase) meshPairPhrase.value = '';
+}
+
+async function meshSubmitPair() {
+    if (!meshPairHost || !meshPairPhrase) return;
+    const host = meshPairHost.value.trim();
+    const phrase = meshPairPhrase.value.trim();
+    if (!host || !phrase) {
+        showMeshFeedback('Host and phrase required.', 'error');
+        return;
+    }
+    showMeshFeedback('Pairing… (handshake + sync round can take a few seconds)', '');
+    try {
+        const r = await fetch(api('/api/mesh/pair/redeem'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ host, phrase })
+        });
+        const data = await r.json();
+        if (data.success) {
+            showMeshFeedback(
+                `Paired with ${abbrevId(data.peerMasterId)}. ` +
+                `Received ${data.opsReceived} op(s), sent ${data.opsSent}.`,
+                'success');
+            hidePairForm();
+            refreshMeshInfo();
+        } else {
+            const code = data.errorCode || 'unknown';
+            const msg = data.errorMessage || '';
+            showMeshFeedback(`Pair failed (${code}): ${msg}`, 'error');
+        }
+    } catch (e) {
+        showMeshFeedback('Network error: ' + (e.message || e), 'error');
+    }
+}
+
+async function meshUnpair(peerId) {
+    if (!peerId) return;
+    if (!confirm(`Unpair ${abbrevId(peerId)}? Future state edits will not flow to that peer until you re-pair.`)) return;
+    try {
+        const r = await fetch(api('/api/mesh/peers/' + encodeURIComponent(peerId)), { method: 'DELETE' });
+        if (r.ok) {
+            showMeshFeedback(`Unpaired ${abbrevId(peerId)}.`, 'success');
+            refreshMeshInfo();
+        } else {
+            showMeshFeedback(`Unpair failed: HTTP ${r.status}`, 'error');
+        }
+    } catch (e) {
+        showMeshFeedback('Network error: ' + (e.message || e), 'error');
+    }
+}
+
+if (meshRefreshBtn) meshRefreshBtn.addEventListener('click', refreshMeshInfo);
+if (meshGenPhraseBtn) meshGenPhraseBtn.addEventListener('click', meshGeneratePhrase);
+if (meshPairBtn) meshPairBtn.addEventListener('click', showPairForm);
+if (meshPairSubmitBtn) meshPairSubmitBtn.addEventListener('click', meshSubmitPair);
+if (meshPairCancelBtn) meshPairCancelBtn.addEventListener('click', hidePairForm);
 
 setTimeout(refreshMeshInfo, 1500);
 

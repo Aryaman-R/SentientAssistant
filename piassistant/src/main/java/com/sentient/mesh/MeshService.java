@@ -3,51 +3,65 @@ package com.sentient.mesh;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 
-import java.util.Map;
+import java.net.URI;
 import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Phase 1 mesh skeleton. Owns:
+ * Per-master mesh service. Owns the peer registry, the
+ * {@link MeshSyncBroadcaster} (the live-gossip fan-out), and a scheduled
+ * reconnect loop that keeps an outbound {@link MeshSyncClient} open to every
+ * paired peer.
  *
+ * <p>Phase 2 final shape:
  * <ul>
- *   <li>The {@link PeerRegistry} (paired peers + pending pairing phrases).</li>
- *   <li>A reference to the {@link ReplicatedDoc} that backs every replicated
- *       mutation (Phase 1's ProfileManager rewire created this).</li>
- *   <li>The master's stable origin id (re-exposed for convenience to callers
- *       like the UI that only have a {@code MeshService} handle).</li>
+ *   <li><b>Gossip</b>: every {@link ReplicatedDoc} mutation flows through the
+ *       broadcaster's {@link ReplicatedDoc.OpListener} hook to every connected
+ *       peer (inbound or outbound, doesn't matter — both sides register their
+ *       sender lambda after reaching AUTHED).</li>
+ *   <li><b>Reconnect</b>: {@link #maintainPeerConnections()} schedules a
+ *       periodic dial for every peer in the registry that the broadcaster
+ *       doesn't currently see. Jittered exponential backoff, capped at 60 s.</li>
+ *   <li><b>Pairing</b>: still one-shot REST + {@link #generatePairingPhrase()}
+ *       on the initiator, {@link MeshSyncClient#pairWith(String)} on the joiner.</li>
  * </ul>
- *
- * <p>No networking yet. Phase 2 will add:
- * <ul>
- *   <li>a {@code /mesh-sync} WebSocket endpoint on {@link com.sentient.WebServer},</li>
- *   <li>a {@code MeshSyncClient} that dials each paired peer, runs the
- *       HKDF-derived handshake (foundations already present:
- *       {@link PairingPhrase}, {@link MeshCrypto}), and pumps ops in both
- *       directions,</li>
- *   <li>an {@link ReplicatedDoc.OpListener} on the doc that fans newly-emitted
- *       local ops out to every connected peer.</li>
- * </ul>
- *
- * <p>The Phase 1 stub already exposes enough state for the Settings → MESH
- * panel to render correctly today (master id + paired-peer list). The
- * "GENERATE PAIRING PHRASE" button only works after Phase 2 lands the
- * matching joiner side, so the panel marks it as such.
  */
 public final class MeshService {
 
     private final ReplicatedDoc doc;
     private final PeerRegistry registry;
+    private final MeshSyncBroadcaster broadcaster;
+
+    /** Per-peer outbound connection state (keepalive client + backoff bookkeeping). */
+    private final Map<String, OutboundLink> outboundLinks = new ConcurrentHashMap<>();
+
+    /** Tracks failed dial attempts to compute backoff. */
+    private final Map<String, BackoffState> backoff = new ConcurrentHashMap<>();
+
+    private ScheduledExecutorService scheduler;
+    private ScheduledFuture<?> maintainTask;
+    private volatile boolean maintainEnabled = false;
 
     public MeshService(ReplicatedDoc doc, PeerRegistry registry) {
         if (doc == null) throw new IllegalArgumentException("doc required");
         if (registry == null) throw new IllegalArgumentException("registry required");
         this.doc = doc;
         this.registry = registry;
+        this.broadcaster = new MeshSyncBroadcaster();
+        // Wire the broadcaster up as the doc's op listener so local mutations
+        // are pushed to every connected peer (loop-prevented by op.origin).
+        doc.setOpListener(broadcaster);
     }
 
     public String masterId() { return doc.originMasterId(); }
     public ReplicatedDoc doc() { return doc; }
     public PeerRegistry registry() { return registry; }
+    public MeshSyncBroadcaster broadcaster() { return broadcaster; }
 
     /**
      * Public-safe snapshot for the UI: master id + every paired peer
@@ -57,14 +71,19 @@ public final class MeshService {
     public JsonObject infoJson() {
         JsonObject o = new JsonObject();
         o.addProperty("masterId", masterId());
-        o.addProperty("phase", 1);
+        o.addProperty("phase", 2);
         o.addProperty("phaseNote",
-                "Phase 1: peer-list persistence + state replication local-only. "
-                        + "Phase 2 will land the actual sync protocol.");
+                "Phase 2: live gossip + reconnect with backoff. "
+                        + "Browser failover ships in Phase 3, mDNS in Phase 4.");
         JsonArray peers = new JsonArray();
-        for (PeerRegistry.Peer p : registry.sortedByMasterId()) peers.add(p.toPublicJson());
+        for (PeerRegistry.Peer p : registry.sortedByMasterId()) {
+            JsonObject pj = p.toPublicJson();
+            pj.addProperty("connected", broadcaster.isConnected(p.masterId));
+            peers.add(pj);
+        }
         o.add("peers", peers);
         o.addProperty("peerCount", peers.size());
+        o.addProperty("connectedCount", broadcaster.connectedPeerCount());
         o.addProperty("pendingPhrases", registry.pendingCount());
 
         Map<String, Object> stateDiag = doc.state().diagnostics();
@@ -79,30 +98,122 @@ public final class MeshService {
         return o;
     }
 
-    /** Pending pairing phrases — for the Phase 2 joiner to verify against. Phase 1 only generates. */
+    /** Pending pairing phrases — for the Phase 2 joiner to verify against. */
     public String generatePairingPhrase() {
         return registry.createPendingPhrase();
     }
 
+    // ── Reconnect loop ─────────────────────────────────
+
     /**
-     * Phase 1 stub for redeem. The networking + handshake aren't wired yet;
-     * calling this just verifies that the phrase is still redeemable
-     * (returns key length on success, null on miss). Phase 2 promotes this
-     * to actually upsert a peer + open a sync session.
+     * Start the periodic reconnect task. Idempotent — calling twice is a
+     * no-op. The scheduler thread is daemon so it doesn't block JVM exit.
      */
-    public Integer redeemPairingPhraseStub(String phrase) {
-        byte[] key = registry.redeemPhrase(phrase);
-        return key == null ? null : key.length;
+    public synchronized void startMaintenance() {
+        if (maintainEnabled) return;
+        maintainEnabled = true;
+        if (scheduler == null) {
+            scheduler = Executors.newScheduledThreadPool(1, r -> {
+                Thread t = new Thread(r, "mesh-reconnect");
+                t.setDaemon(true);
+                return t;
+            });
+        }
+        // First dial happens after 2 s, then every 5 s.
+        maintainTask = scheduler.scheduleAtFixedRate(this::maintainPeerConnections,
+                2, 5, TimeUnit.SECONDS);
     }
 
     /**
-     * Hook for the Phase 2 sync layer to register itself as an op listener
-     * on the doc. Calling this in Phase 1 today simply wires the listener;
-     * since no peer connections exist yet, the listener never fires across
-     * the wire. Idempotent — last setter wins (mirrors ReplicatedDoc's API).
+     * Stop the periodic reconnect task + close every outbound link. Used by
+     * tests + by clean shutdown. Idempotent.
      */
-    public void setOpListener(ReplicatedDoc.OpListener listener) {
-        doc.setOpListener(listener);
+    public synchronized void stopMaintenance() {
+        maintainEnabled = false;
+        if (maintainTask != null) {
+            maintainTask.cancel(false);
+            maintainTask = null;
+        }
+        if (scheduler != null) {
+            scheduler.shutdownNow();
+            scheduler = null;
+        }
+        // Close every active outbound link.
+        for (Map.Entry<String, OutboundLink> e : outboundLinks.entrySet()) {
+            try { e.getValue().close(); } catch (Exception ignored) {}
+        }
+        outboundLinks.clear();
+        backoff.clear();
+    }
+
+    /**
+     * Examine every paired peer; if no live outbound connection exists and
+     * the backoff window has elapsed, dial. Designed to be cheap to call
+     * frequently — the actual dial work is async on the HttpClient executor.
+     */
+    public void maintainPeerConnections() {
+        if (!maintainEnabled) return;
+        long now = System.currentTimeMillis();
+        for (PeerRegistry.Peer peer : registry.sortedByMasterId()) {
+            if (peer.url == null || peer.url.isEmpty()) continue;
+            // Already connected (inbound or outbound)? Skip.
+            if (broadcaster.isConnected(peer.masterId)) continue;
+            // Already have an outbound dial in flight? Skip.
+            OutboundLink existing = outboundLinks.get(peer.masterId);
+            if (existing != null && existing.isAlive()) continue;
+            // Backoff window not yet expired? Skip.
+            BackoffState bs = backoff.get(peer.masterId);
+            if (bs != null && bs.nextAttemptAtMs > now) continue;
+            dialPeer(peer);
+        }
+    }
+
+    private void dialPeer(PeerRegistry.Peer peer) {
+        URI uri;
+        try { uri = URI.create(peer.url); }
+        catch (Exception e) { return; }
+        MeshSyncClient client = new MeshSyncClient(this, uri);
+        client.enableGossipMode(broadcaster);
+        OutboundLink link = new OutboundLink(client);
+        outboundLinks.put(peer.masterId, link);
+        client.connectAuthenticated(peer.masterId).whenComplete((res, err) -> {
+            if (err != null || res == null || !res.success) {
+                bumpBackoff(peer.masterId);
+                outboundLinks.remove(peer.masterId, link);
+                try { client.close(); } catch (Exception ignored) {}
+            } else {
+                // Success — reset backoff. Link stays in map; we'll prune
+                // when isAlive() flips false (on close).
+                backoff.remove(peer.masterId);
+            }
+        });
+    }
+
+    private void bumpBackoff(String peerId) {
+        BackoffState bs = backoff.compute(peerId, (k, v) -> {
+            if (v == null) v = new BackoffState();
+            v.attempts++;
+            // Exponential: 1s, 2s, 4s, 8s, 16s, 32s, 60s (cap).
+            long base = Math.min(60_000L, 1_000L << Math.min(6, v.attempts - 1));
+            // Jitter ±25% so two masters reconnecting after a flap don't lockstep.
+            long jitter = (long) (base * 0.25 * (Math.random() * 2 - 1));
+            v.nextAttemptAtMs = System.currentTimeMillis() + base + jitter;
+            return v;
+        });
+        // bs unused below — assignment was just for the side-effect.
+        if (bs == null) return;
+    }
+
+    private static final class OutboundLink {
+        final MeshSyncClient client;
+        OutboundLink(MeshSyncClient c) { this.client = c; }
+        boolean isAlive() { return !client.isClosed(); }
+        void close() { client.close(); }
+    }
+
+    private static final class BackoffState {
+        int attempts;
+        long nextAttemptAtMs;
     }
 
     // ── Diagnostics helpers ─────────────────────────────
@@ -111,7 +222,27 @@ public final class MeshService {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("masterId", masterId());
         out.put("peers", registry.diagnostics());
+        out.put("connectedPeers", broadcaster.connectedPeers());
         out.put("state", doc.state().diagnostics());
         return out;
+    }
+
+    /**
+     * Test-only hook: route the doc's op listener through this listener
+     * instead of the broadcaster. Used by older Phase 1 tests; production
+     * code should not call this.
+     */
+    public void setOpListener(ReplicatedDoc.OpListener listener) {
+        doc.setOpListener(listener);
+    }
+
+    /**
+     * Phase 1 stub for redeem — preserved for backward compatibility with
+     * the original test surface. Phase 2 has the real flow via
+     * {@link MeshSyncClient#pairWith}.
+     */
+    public Integer redeemPairingPhraseStub(String phrase) {
+        byte[] key = registry.redeemPhrase(phrase);
+        return key == null ? null : key.length;
     }
 }

@@ -54,6 +54,7 @@ public final class MeshSyncSession {
     private byte[] myNonce;        // remembered between rounds
     private byte[] remoteNonce;
     private boolean openedPairingFlow = false;
+    private boolean registeredWithBroadcaster = false;
 
     public MeshSyncSession(MeshService mesh, Consumer<JsonObject> sender) {
         if (mesh == null || sender == null) throw new IllegalArgumentException();
@@ -94,8 +95,28 @@ public final class MeshSyncSession {
     }
 
     public void close() {
+        // Drop ourselves from the live-gossip set so the broadcaster doesn't
+        // send to a dead transport. Idempotent — safe to call twice.
+        if (registeredWithBroadcaster && mesh.broadcaster() != null
+                && remoteMasterId != null && !remoteMasterId.isEmpty()) {
+            mesh.broadcaster().unregister(remoteMasterId, sender);
+            registeredWithBroadcaster = false;
+        }
         state = State.CLOSED;
         sessionKey = null;
+    }
+
+    /**
+     * Promote this session into the broadcaster's live-gossip set, so future
+     * local ops on the doc get pushed to this peer over the same WebSocket.
+     * Called exactly once per session, right after AUTHED is reached.
+     */
+    private void promoteToGossip() {
+        if (registeredWithBroadcaster) return;
+        if (mesh.broadcaster() == null) return;
+        if (remoteMasterId == null || remoteMasterId.isEmpty()) return;
+        mesh.broadcaster().register(remoteMasterId, sender);
+        registeredWithBroadcaster = true;
     }
 
     // ── Handshake handlers ──────────────────────────────
@@ -187,6 +208,7 @@ public final class MeshSyncSession {
         paired.addProperty("masterId", mesh.masterId());
         send(paired);
         state = State.AUTHED;
+        promoteToGossip();
 
         // Kick off sync by emitting our vector.
         sendVector();
@@ -232,6 +254,7 @@ public final class MeshSyncSession {
         out.addProperty("hmac", java.util.Base64.getEncoder().encodeToString(proof));
         send(out);
         state = State.AUTHED;
+        promoteToGossip();
 
         sendVector();
     }

@@ -71,6 +71,16 @@ public final class MeshSyncClient implements AutoCloseable {
     private volatile boolean sentVector = false;
     private volatile boolean receivedPeerOps = false;
 
+    /** Phase 2 gossip: when set, the WS stays open after the first round and
+     *  we register ourselves with the broadcaster so future local ops flow
+     *  to this peer over the same connection. Defaults to null (one-shot). */
+    private volatile MeshSyncBroadcaster gossipBroadcaster;
+    /** Sender lambda used by the broadcaster — kept as a field so we can
+     *  unregister with the exact same reference on close. */
+    private java.util.function.Consumer<JsonObject> gossipSender;
+    private volatile boolean registeredWithBroadcaster = false;
+    private volatile boolean closedExplicitly = false;
+
     public static final class Result {
         public final boolean success;
         public final String remoteMasterId;
@@ -89,6 +99,24 @@ public final class MeshSyncClient implements AutoCloseable {
         if (mesh == null || uri == null) throw new IllegalArgumentException();
         this.mesh = mesh;
         this.uri = uri;
+    }
+
+    /**
+     * Switch the client into Phase-2 live-gossip mode. The WebSocket stays
+     * open after the first vector/ops round, and the client registers itself
+     * with the supplied {@link MeshSyncBroadcaster} so any local op fired by
+     * {@link ReplicatedDoc} is pushed to the connected peer.
+     *
+     * <p>Must be called before {@link #connectAuthenticated} or
+     * {@link #pairWith}.
+     */
+    public void enableGossipMode(MeshSyncBroadcaster broadcaster) {
+        this.gossipBroadcaster = broadcaster;
+    }
+
+    /** Has this client been closed (either by the caller, an error, or a remote close)? */
+    public boolean isClosed() {
+        return closedExplicitly || completed.isDone();
     }
 
     /**
@@ -303,7 +331,16 @@ public final class MeshSyncClient implements AutoCloseable {
             completed.complete(new Result(true, remoteMasterId,
                     sessionKey == null ? null : Arrays.copyOf(sessionKey, sessionKey.length),
                     opsReceived, opsSent, null, null));
-            // Close from our side a beat later so any in-flight messages flush.
+            MeshSyncBroadcaster b = gossipBroadcaster;
+            if (b != null && remoteMasterId != null && !remoteMasterId.isEmpty()) {
+                // Gossip mode: keep the WS open so the broadcaster can push
+                // local ops to this peer.
+                this.gossipSender = this::send;
+                b.register(remoteMasterId, gossipSender);
+                registeredWithBroadcaster = true;
+                return;
+            }
+            // One-shot mode: close from our side a beat later so any in-flight messages flush.
             WebSocket s = ws.get();
             if (s != null) {
                 try { s.sendClose(WebSocket.NORMAL_CLOSURE, "done").join(); }
@@ -375,6 +412,8 @@ public final class MeshSyncClient implements AutoCloseable {
 
     @Override
     public void close() {
+        closedExplicitly = true;
+        deregisterFromBroadcaster();
         WebSocket s = ws.get();
         if (s != null) {
             try { s.sendClose(WebSocket.NORMAL_CLOSURE, "close").join(); }
@@ -384,6 +423,15 @@ public final class MeshSyncClient implements AutoCloseable {
             completed.complete(new Result(false, remoteMasterId, null, opsReceived, opsSent,
                     "closed", "client closed"));
         }
+    }
+
+    private void deregisterFromBroadcaster() {
+        if (!registeredWithBroadcaster) return;
+        MeshSyncBroadcaster b = gossipBroadcaster;
+        if (b != null && remoteMasterId != null && !remoteMasterId.isEmpty() && gossipSender != null) {
+            b.unregister(remoteMasterId, gossipSender);
+        }
+        registeredWithBroadcaster = false;
     }
 
     // ── WebSocket.Listener — buffers text frames, decodes to JSON ──
@@ -407,6 +455,7 @@ public final class MeshSyncClient implements AutoCloseable {
         }
         @Override
         public CompletionStage<?> onClose(WebSocket ws, int statusCode, String reason) {
+            deregisterFromBroadcaster();
             if (!completed.isDone()) {
                 completed.complete(new Result(false, remoteMasterId, null, opsReceived, opsSent,
                         "ws_close", "code=" + statusCode + " reason=" + reason));
@@ -415,6 +464,7 @@ public final class MeshSyncClient implements AutoCloseable {
         }
         @Override
         public void onError(WebSocket ws, Throwable error) {
+            deregisterFromBroadcaster();
             fail("ws_error", error.getMessage() == null ? "ws error" : error.getMessage());
         }
     }

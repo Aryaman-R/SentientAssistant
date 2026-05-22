@@ -658,9 +658,9 @@
                         credential vault, OAuth tokens, or chat history ever crosses the mesh.
                         See <code>MESH_PLAN.md</code> for the full design.
                         <br><br>
-                        <strong>Phase 1 (this build):</strong> peer-list persistence + local state
-                        replication. <strong>Phase 2 (next build):</strong> actual sync protocol
-                        between paired masters + browser failover.
+                        <strong>Phase 2 (this build):</strong> live gossip between paired masters
+                        with automatic reconnect. <strong>Phase 3 (next):</strong> transparent
+                        browser failover when a master goes down.
                     </div>
                     <div class="setting-status-row">
                         <span class="setting-label">This master's ID</span>
@@ -685,8 +685,42 @@
                     </div>
                     <div class="mesh-peer-list" id="meshPeerList"></div>
                     <div class="settings-actions">
-                        <button class="timer-btn play-btn" id="meshPairBtn" title="Phase 2 — not wired yet">PAIR WITH ANOTHER MASTER</button>
+                        <button class="timer-btn play-btn" id="meshGenPhraseBtn">GENERATE PAIRING PHRASE</button>
+                        <button class="timer-btn play-btn" id="meshPairBtn">PAIR WITH ANOTHER MASTER</button>
                     </div>
+
+                    <!-- Phrase display panel — shown after GENERATE PAIRING PHRASE -->
+                    <div class="mesh-phrase-panel" id="meshPhrasePanel" style="display:none">
+                        <div class="setting-hint" style="margin-bottom:6px">
+                            Read this 6-word phrase to the other master, which should click
+                            <strong>PAIR WITH ANOTHER MASTER</strong> and type it in. Phrase expires
+                            in <span id="meshPhraseCountdown">60</span> s.
+                        </div>
+                        <div class="mesh-phrase-text" id="meshPhraseText">—</div>
+                    </div>
+
+                    <!-- Pair-with-master panel — shown after PAIR WITH ANOTHER MASTER -->
+                    <div class="mesh-pair-panel" id="meshPairPanel" style="display:none">
+                        <div class="setting-hint" style="margin-bottom:6px">
+                            Enter the other master's <code>host:port</code> (the same address you'd
+                            use in a browser) and the 6-word pairing phrase it generated.
+                        </div>
+                        <div class="setting-status-row">
+                            <span class="setting-label">Host</span>
+                            <input type="text" id="meshPairHost" placeholder="192.168.1.42:7070"
+                                   style="flex:1;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 8px;font-family:monospace">
+                        </div>
+                        <div class="setting-status-row">
+                            <span class="setting-label">Phrase</span>
+                            <input type="text" id="meshPairPhrase" placeholder="apple banana ..."
+                                   style="flex:1;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 8px;font-family:monospace">
+                        </div>
+                        <div class="settings-actions">
+                            <button class="timer-btn play-btn" id="meshPairSubmitBtn">PAIR</button>
+                            <button class="timer-btn stop-btn" id="meshPairCancelBtn">CANCEL</button>
+                        </div>
+                    </div>
+
                     <div class="setting-feedback" id="meshFeedback"></div>
                 </div>
 

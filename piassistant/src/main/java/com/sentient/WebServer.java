@@ -128,6 +128,11 @@ public class WebServer {
         app.start(PORT);
         System.out.println("[WebServer] Running at http://localhost:" + PORT);
 
+        // Start the mesh maintenance loop: every paired peer in the registry
+        // gets a periodic dial; once an outbound link is up the broadcaster
+        // fans local ops out over it.
+        mesh.startMaintenance();
+
         // Open browser automatically
         try {
             String os = System.getProperty("os.name").toLowerCase();
@@ -144,6 +149,7 @@ public class WebServer {
         if (listener != null)
             listener.stop();
         TextToSpeech.shutdown();
+        mesh.stopMaintenance();
         app.stop();
     }
 
@@ -2537,7 +2543,24 @@ public class WebServer {
 
     // ── Broadcast to all WS clients ─────────────────────
 
+    /**
+     * Monotonic per-master broadcast sequence. Increments on every {@link #broadcast}
+     * call. Browsers use this in combination with {@code origin_master_id} to dedupe
+     * messages when they're connected to multiple masters during Phase 3 failover.
+     */
+    private final java.util.concurrent.atomic.AtomicLong broadcastSeq =
+            new java.util.concurrent.atomic.AtomicLong(0);
+
     private void broadcast(JsonObject msg) {
+        // Phase 2 footprint: every browser-bound broadcast carries the origin
+        // master id + a per-master seq. Phase 3 uses these to dedupe when a
+        // browser is briefly connected to two paired masters.
+        if (msg != null && !msg.has("origin_master_id")) {
+            msg.addProperty("origin_master_id", mesh.masterId());
+        }
+        if (msg != null && !msg.has("origin_seq")) {
+            msg.addProperty("origin_seq", broadcastSeq.incrementAndGet());
+        }
         String json = msg.toString();
         clients.removeIf(ctx -> {
             try {
