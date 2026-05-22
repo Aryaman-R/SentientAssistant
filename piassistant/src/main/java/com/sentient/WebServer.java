@@ -64,6 +64,7 @@ public class WebServer {
     private final com.sentient.service.BriefingService briefings;
     private final com.sentient.service.HomeAssistantService homeAssistant;
     private final com.sentient.service.FlashcardService cards;
+    private final com.sentient.service.PresenceService presence;
     private Listener listener;
 
     // Active WebSocket clients
@@ -115,6 +116,8 @@ public class WebServer {
         this.homeAssistant = new com.sentient.service.HomeAssistantService();
         // STRETCH §12: spaced-repetition flashcards.
         this.cards = new com.sentient.service.FlashcardService();
+        // STRETCH §1: ambient room awareness (browser channel only for v1).
+        this.presence = new com.sentient.service.PresenceService();
 
         this.app = Javalin.create(config -> {
             config.staticFiles.add("/web", Location.CLASSPATH);
@@ -353,6 +356,7 @@ public class WebServer {
             ws.onClose(ctx -> {
                 clients.remove(ctx);
                 deviceMeta.remove(ctx.sessionId());
+                presence.onDeviceDisconnected(ctx.sessionId());
                 System.out.println("[WS] Client disconnected: " + ctx.sessionId());
             });
 
@@ -408,8 +412,19 @@ public class WebServer {
                         meta.addProperty("name", msg.has("name") ? msg.get("name").getAsString() : "Device");
                         meta.addProperty("platform", msg.has("platform") ? msg.get("platform").getAsString() : "");
                         if (msg.has("capabilities")) meta.add("capabilities", msg.get("capabilities"));
+                        // STRETCH §1: pick up room / owner hints if the browser
+                        // sent them (saved in localStorage on previous SET_ROOM calls).
+                        String room = msg.has("room") ? msg.get("room").getAsString() : "";
+                        String owner = msg.has("owner") ? msg.get("owner").getAsString() : "";
+                        if (!room.isEmpty()) meta.addProperty("room", room);
+                        if (!owner.isEmpty()) meta.addProperty("owner", owner);
                         meta.addProperty("lastSeen", System.currentTimeMillis());
                         deviceMeta.put(ctx.sessionId(), meta);
+                        presence.onDeviceConnected(ctx.sessionId(),
+                                owner.isEmpty()
+                                        ? (meta.has("name") ? meta.get("name").getAsString() : "guest")
+                                        : owner,
+                                room);
                         // Broadcast device list update so every tab sees the new device
                         broadcastDeviceList();
                         break;
@@ -723,6 +738,16 @@ public class WebServer {
         // Empty when nothing scores high enough, so injection is a no-op.
         String memoryBlock = memory.buildPromptBlock(text, 5);
 
+        // STRETCH §1: prepend a one-line ambient presence summary so the LLM
+        // knows who's home + where they are when answering "is anyone in the
+        // office?", "ask Maya about dinner", etc.
+        String presenceLine = presence.systemPromptLine();
+        if (!presenceLine.isEmpty()) {
+            memoryBlock = (memoryBlock == null ? "" : memoryBlock)
+                    + (memoryBlock != null && !memoryBlock.isEmpty() ? "\n\n" : "")
+                    + "## Presence\n" + presenceLine;
+        }
+
         if ("local".equals(chosen)) {
             if (localLlm.isUp()) {
                 future = localLlm.processCommand(text, modelOverride, imageBase64, fileName, fileType, memoryBlock);
@@ -840,6 +865,39 @@ public class WebServer {
                     cmdMsg.addProperty("type", "command");
                     cmdMsg.addProperty("action", "ADD_EVENT");
                     cmdMsg.addProperty("param", evTitle);
+                    broadcast(cmdMsg);
+                    continue;
+                }
+
+                // STRETCH §1: SET_ROOM tags the speaker's session with a room.
+                if ("SET_ROOM".equals(cmd[0]) && cmd[1] != null) {
+                    String room = cmd[1].trim();
+                    String sid = currentSessionId == null || currentSessionId.isEmpty()
+                            ? "default" : currentSessionId;
+                    presence.setRoomForDevice(sid, room);
+                    JsonObject cmdMsg = new JsonObject();
+                    cmdMsg.addProperty("type", "command");
+                    cmdMsg.addProperty("action", "SET_ROOM");
+                    cmdMsg.addProperty("param", room);
+                    cmdMsg.addProperty("success", true);
+                    broadcast(cmdMsg);
+                    continue;
+                }
+
+                // STRETCH §1: WHO_IS_HERE returns the current presence snapshot.
+                if ("WHO_IS_HERE".equals(cmd[0])) {
+                    String room = cmd[1] == null ? "" : cmd[1].trim();
+                    JsonObject cmdMsg = new JsonObject();
+                    cmdMsg.addProperty("type", "command");
+                    cmdMsg.addProperty("action", "WHO_IS_HERE");
+                    cmdMsg.addProperty("param", room);
+                    JsonArray arr = new JsonArray();
+                    if (room.isEmpty()) {
+                        for (com.sentient.service.PresenceService.PresenceRecord r : presence.snapshot()) arr.add(r.toJson());
+                    } else {
+                        for (com.sentient.service.PresenceService.PresenceRecord r : presence.whoIsInRoom(room)) arr.add(r.toJson());
+                    }
+                    cmdMsg.add("records", arr);
                     broadcast(cmdMsg);
                     continue;
                 }
@@ -2527,6 +2585,31 @@ public class WebServer {
             out.addProperty("success", removed);
             ctx.status(removed ? 200 : 404).result(out.toString());
             ctx.contentType("application/json");
+        });
+
+        // ── Presence (STRETCH §1) Endpoints ─────────────────
+        app.get("/api/presence", ctx -> {
+            JsonObject o = presence.toJson();
+            o.addProperty("summary", presence.systemPromptLine());
+            ctx.result(o.toString()); ctx.contentType("application/json");
+        });
+        app.put("/api/presence", ctx -> {
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            String deviceId = getStr(body, "deviceId", "");
+            String person = getStr(body, "person", "");
+            String room = getStr(body, "room", "");
+            if (deviceId.isEmpty()) {
+                ctx.status(400).result("{\"error\":\"deviceId required\"}");
+                return;
+            }
+            presence.setManual(deviceId, person, room);
+            ctx.result(presence.toJson().toString());
+            ctx.contentType("application/json");
+        });
+        app.delete("/api/presence/{deviceId}", ctx -> {
+            presence.onDeviceDisconnected(ctx.pathParam("deviceId"));
+            ctx.result("{\"success\":true}"); ctx.contentType("application/json");
         });
 
         // ── Flashcards (STRETCH §12) Endpoints ──────────────

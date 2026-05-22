@@ -457,11 +457,20 @@ function deviceDisplayName() {
     return `${name} · ${tabSessionId.slice(-5)}`;
 }
 function registerDevice() {
+    // STRETCH §1: include room/owner from localStorage so the server's
+    // PresenceService can tag this device's records correctly on connect.
+    let room = '', owner = '';
+    try {
+        room = localStorage.getItem('sentient_presence_room') || '';
+        owner = localStorage.getItem('sentient_presence_owner') || '';
+    } catch {}
     sendWS({
         type: 'register_device',
         name: deviceDisplayName(),
         platform: navigator.platform || '',
-        capabilities: ['screen-capture-getDisplayMedia']
+        capabilities: ['screen-capture-getDisplayMedia'],
+        room,
+        owner
     });
 }
 let knownDevices = [];
@@ -4156,6 +4165,82 @@ if (cardsAddBtn) cardsAddBtn.addEventListener('click', addCard);
 if (cardsReviewBtn) cardsReviewBtn.addEventListener('click', startReview);
 if (cardsReviewFlipBtn) cardsReviewFlipBtn.addEventListener('click', flipCard);
 setTimeout(refreshCards, 2200);
+
+// ── Ambient Presence (STRETCH §1) UI ─────────────────────
+const presenceRoom = document.getElementById('presenceRoom');
+const presenceOwner = document.getElementById('presenceOwner');
+const presenceSaveBtn = document.getElementById('presenceSaveBtn');
+const presenceList = document.getElementById('presenceList');
+const presenceFeedback = document.getElementById('presenceFeedback');
+
+function loadPresenceLocal() {
+    try {
+        if (presenceRoom) presenceRoom.value = localStorage.getItem('sentient_presence_room') || '';
+        if (presenceOwner) presenceOwner.value = localStorage.getItem('sentient_presence_owner') || '';
+    } catch {}
+}
+
+function savePresenceLocal() {
+    try {
+        if (presenceRoom) localStorage.setItem('sentient_presence_room', presenceRoom.value || '');
+        if (presenceOwner) localStorage.setItem('sentient_presence_owner', presenceOwner.value || '');
+    } catch {}
+}
+
+async function announcePresence() {
+    savePresenceLocal();
+    // Re-send register_device with the new room/owner so the server's PresenceService picks it up.
+    const room = (presenceRoom && presenceRoom.value.trim()) || '';
+    const owner = (presenceOwner && presenceOwner.value.trim()) || '';
+    if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+            const payload = {
+                type: 'register_device',
+                name: localStorage.getItem('sentient_deviceName') || navigator.platform || 'Browser',
+                platform: navigator.platform || '',
+                room,
+                owner
+            };
+            ws.send(JSON.stringify(payload));
+            if (presenceFeedback) {
+                presenceFeedback.textContent = `Announced: ${owner || '(no owner)'} in ${room || '(no room)'}.`;
+                presenceFeedback.className = 'setting-feedback success';
+            }
+            refreshPresence();
+        } catch (e) {}
+    }
+}
+
+async function refreshPresence() {
+    if (!presenceList) return;
+    try {
+        const r = await fetch(api('/api/presence'));
+        if (!r.ok) return;
+        const data = await r.json();
+        const records = data.records || [];
+        if (records.length === 0) {
+            presenceList.innerHTML = '<div class="setting-hint" style="margin-top:6px">No active presence records.</div>';
+            return;
+        }
+        presenceList.innerHTML = `
+            <div class="setting-hint" style="margin:8px 0;font-family:ui-monospace,Menlo,monospace;font-size:11px">
+                <strong>LLM injection:</strong> ${data.summary || '(none)'}
+            </div>
+        ` + records.map(rc => `
+            <div class="presence-row">
+                <span class="presence-person">${rc.person}</span>
+                <span class="presence-room">${rc.room || '(no room)'}</span>
+                <span class="presence-meta">${rc.source} · conf=${rc.confidence.toFixed(2)}</span>
+                <span class="presence-meta">${new Date(rc.lastSeenMs).toLocaleTimeString()}</span>
+            </div>
+        `).join('');
+    } catch (e) {}
+}
+
+if (presenceSaveBtn) presenceSaveBtn.addEventListener('click', announcePresence);
+loadPresenceLocal();
+setTimeout(refreshPresence, 2400);
+setInterval(refreshPresence, 15_000);
 
 // Phase 4 — mDNS discovery list
 const meshDiscoveredBadge = document.getElementById('meshDiscoveredBadge');

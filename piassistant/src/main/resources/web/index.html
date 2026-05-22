@@ -734,6 +734,30 @@
                     <div class="setting-feedback" id="meshFeedback"></div>
                 </div>
 
+                <!-- ── Ambient presence (STRETCH §1, phase 1) ── -->
+                <div class="settings-group" id="settingsPresence">
+                    <div class="panel-sub-header">AMBIENT · PRESENCE</div>
+                    <div class="setting-hint">
+                        STRETCH §1 (Phase 1 — browser channel). Tag this browser with a
+                        <strong>room</strong> and <strong>owner</strong>; presence is then
+                        injected into the LLM system prompt so the assistant knows who's
+                        around. Voice command <code>[CMD:SET_ROOM:&lt;room&gt;]</code> updates the
+                        room live; <code>[CMD:WHO_IS_HERE]</code> reports the current snapshot.
+                        Camera-based detection ships in a follow-up phase.
+                    </div>
+                    <div class="setting-status-row">
+                        <span class="setting-label">This browser's room</span>
+                        <input type="text" id="presenceRoom" placeholder="office"
+                               style="flex:1;max-width:200px;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 8px;font-family:monospace">
+                        <span class="setting-label" style="margin-left:14px">Owner</span>
+                        <input type="text" id="presenceOwner" placeholder="Aryaman"
+                               style="flex:1;max-width:200px;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 8px;font-family:monospace">
+                        <button class="timer-btn play-btn" id="presenceSaveBtn" style="margin-left:auto">SAVE & ANNOUNCE</button>
+                    </div>
+                    <div class="presence-list" id="presenceList"></div>
+                    <div class="setting-feedback" id="presenceFeedback"></div>
+                </div>
+
                 <!-- ── Cognitive coach (STRETCH §12) ── -->
                 <div class="settings-group" id="settingsCards">
                     <div class="panel-sub-header">LEARN · FLASHCARDS (SM-2)</div>

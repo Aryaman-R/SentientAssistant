@@ -3058,6 +3058,22 @@ body {
 .card-back { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card-due { color: var(--accent-green); font-family: ui-monospace, Menlo, monospace; font-size: 10px; }
 .card-meta { color: var(--text-muted); font-family: ui-monospace, Menlo, monospace; font-size: 10px; }
+
+/* ── Ambient presence (STRETCH §1) ──────────────────── */
+.presence-list { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+.presence-row {
+    display: grid;
+    grid-template-columns: 140px 140px 1fr auto;
+    gap: 10px; align-items: center;
+    padding: 6px 10px;
+    background: var(--bg-item);
+    border: 1px solid var(--border-dark);
+    border-radius: 4px;
+    font-size: 11px;
+}
+.presence-person { color: var(--accent-green); font-weight: 600; }
+.presence-room { color: var(--accent-blue); }
+.presence-meta { color: var(--text-muted); font-family: ui-monospace, Menlo, monospace; font-size: 10px; }
 .mesh-phrase-text {
     font-family: ui-monospace, Menlo, monospace;
     font-size: 18px;
