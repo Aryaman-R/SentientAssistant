@@ -12,12 +12,22 @@ trusting any single piece of hardware.
 
 ---
 
-## Status — 2026-05-20
+## Status — 2026-05-22
 
 A quick-read snapshot of where this branch sits today. Detail lives in
 the per-phase sections below.
 
-### ✅ Done (this branch, 7 commits)
+### ✅ Done (this branch — Phases 1 through 5 all shipped)
+
+**Two masters now pair (one click + one 6-word phrase), gossip every
+local edit to each other in real time, dial each other back after a
+disconnect with jittered backoff, and discover each other on the LAN
+via mDNS. Browsers cache the peer list and rotate over on WS failure.
+Anti-replay drops ops with HLC.wall >5 min behind the highest known
+from that origin, and a per-test regression scans every line of the
+op log against a forbidden-prefix list (vault, auth, oauth, env, …).**
+
+### ✅ Phase 1 — Foundations (original landing)
 
 **The replication backbone is in AND two masters can now actually pair
 + sync over a real WebSocket.** Every state mutation that used to go
@@ -55,14 +65,80 @@ pair flow, mutates state on each side, and asserts convergence.
 - `ProfileManagerScenario`: legacy `user_profile.json` migrates → 15 ops emitted; typed setters work; legacy direct-mutation pattern (`task.googleId = …`) reconciled into ops at `saveProfile()`; reflective "restart" preserves state; master id stable across restarts; restart emits zero redundant ops.
 - `MeshSyncScenario`: two Javalin masters in one JVM on ephemeral ports + sandboxed home dirs; **pair + sync** drives the full handshake and verifies both replicas hold the same LWW winner + the union of OR-Set adds; **auth + reconnect** uses the stored HMAC key (no phrase) and propagates a fresh op; **wrong-phrase** fails cleanly with `no_phrase` / `remote_error` and neither side persists the other.
 
-### 🔲 Not yet done
+### ✅ Phase 2 — Sync wire + live gossip + reconnect
 
-| Phase | Scope | Status |
-|---|---|---|
-| **Phase 2 — remainder** | Persistent sync connections + gossip on local ops (so mutations after the initial round propagate live); `origin_master_id` field on every existing `/ws` broadcast (lays Phase 3 groundwork); MESH-panel pairing UX in the browser (the REST endpoints exist, the UI buttons don't drive them yet); reconnect-with-backoff in `MeshSyncClient` | ⏳ next |
-| **Phase 3** | Browser transparent failover (`peers` list pushed to clients, dedup of broadcasts, "bound master" sidebar badge) | ⏳ |
-| **Phase 4** | Auto-discovery (mDNS via `jmdns`, Tailscale-tag enumeration, "discovered peers" UI) | ⏳ |
-| **Phase 5** | Hardening (proper Noise XX handshake replacing the HKDF stub; anti-replay; replication-exclusion regression test; optional TLS for `/mesh-sync`) | ⏳ |
+- `/mesh-sync` WS endpoint with `pair_hello / pair_challenge /
+  pair_complete / paired` + `auth_hello / auth_ok` handshakes (all
+  HMAC-domain-separated).
+- `MeshSyncSession` server-side state machine; `MeshSyncClient` outbound
+  client (zero new deps, Java 17 `HttpClient.newWebSocketBuilder`).
+- Vector-clock + ops exchange driven from both sides.
+- **Gossip** — `MeshSyncBroadcaster` sits on the `ReplicatedDoc.OpListener`
+  hook and pushes every newly-applied op to every currently-connected
+  peer (skipping the op's origin). Inbound sessions + outbound clients
+  both register themselves after AUTHED.
+- **Reconnect** — `MeshService.startMaintenance()` runs a daemon
+  scheduler that dials every paired peer that's currently offline.
+  Jittered exponential backoff 1→2→4→8→…→60 s.
+- **Pairing UX** — `Settings → MESH` panel now drives the REST
+  endpoints (GENERATE PAIRING PHRASE with a 60 s countdown, PAIR WITH
+  ANOTHER MASTER with a host:port + phrase form, live/offline dot per
+  peer, per-peer UNPAIR action).
+- **`origin_master_id` + `origin_seq` on every `/ws` broadcast.**
+- Tests: `MeshSyncScenario` (3 cases) + `MeshGossipScenario` (live
+  two-way gossip + maintenance-driven reconnect).
+
+### ✅ Phase 3 — Browser failover
+
+- WebServer pushes a `mesh_peers` payload to every browser on connect
+  (self + every paired peer with their `wsUrl`).
+- Browser caches the list to `localStorage` (`sentient_meshPeers`) and
+  the bound master id (`sentient_boundMaster`).
+- Incoming broadcasts deduped by `(origin_master_id, origin_seq)` so
+  a brief multi-master connection doesn't double-render messages.
+- WS reconnect loop rotates to the next cached peer after two
+  consecutive failures.
+- Sidebar shows a `boundMasterBadge` with the short master id.
+- `BrowserWsCheck`: connects to `/ws`, triggers a broadcast (vault
+  toggle + briefing preview), asserts mesh_peers + origin-stamped
+  broadcast + briefing all arrive.
+
+### ✅ Phase 4 — mDNS auto-discovery
+
+- `MeshDiscovery` wraps a JmDNS responder + listener. Advertises
+  `_sentient-master._tcp` with masterId in TXT; listens for the same
+  service type from peers.
+- `GET /api/mesh/discovered` returns the snapshot (minus self + minus
+  peers we've already paired with).
+- Settings → MESH panel polls every 10 s + offers one-click PAIR…
+  buttons that prefill the existing PAIR form with the discovered
+  host:port.
+- jmdns init failures degrade gracefully (Docker without --net=host,
+  no multicast IFC, etc.).
+- `MeshDiscoveryScenario` covers the inject test-seam + a real
+  two-process JmDNS round-trip with a graceful skip on multicast-less
+  environments.
+
+### ✅ Phase 5 — Hardening
+
+- **Anti-replay**: `ReplicatedDoc.applyRemote` tracks the highest
+  HLC.wall observed per origin; ops more than 5 min behind that
+  high-water mark are dropped + counted in `suspiciousReplaysCount()`.
+- **Replication-exclusion regression test**: `MeshExclusionScenario`
+  drives a realistic mutation mix through `ReplicatedDoc`, scans every
+  line of the resulting op log, and asserts NO `target` starts with a
+  forbidden prefix (`vault.`, `auth.`, `oauth.`, `env.`, `apiKey.`,
+  `spotifyToken.`, `googleAuth.`, `vaultKey.`, `credentials.`). Also
+  lays down fake vault / auth fixtures and asserts the bytes are
+  intact after churn — the mesh layer never reads them.
+
+### 🔲 Deferred to a future branch
+
+| Scope | Notes |
+|---|---|
+| Proper Noise XX handshake | The current HKDF-derived key is fine for LAN-trust pairing inside the 30-second phrase window. Noise XX gives us forward-secrecy + long-lived signing keys; this is a `southernstorm/noise-java` integration. |
+| TLS for `/mesh-sync` | Funnel-exposed masters would benefit from `wss://`. Today the path is LAN-only. |
+| Tailscale-aware discovery | Enumerate peers from `tailscale status --json` in addition to mDNS. |
 
 **Phase 2 — what's left, ordered by user-visibility:**
 
