@@ -5379,6 +5379,7 @@ function renderAgentDetail(a) {
             <span class="agent-artefact-name">📄 ${escapeHtml(art.name || '')}</span>
             <span class="agent-artefact-bytes">${art.bytes || 0} B</span>
             <button class="agent-art-view" data-name="${escapeHtml(art.name || '')}">view</button>
+            <button class="agent-art-copy" data-name="${escapeHtml(art.name || '')}">copy</button>
             <button class="agent-art-dl" data-name="${escapeHtml(art.name || '')}">download</button>
         </div>`).join('') || '<div class="muted">No artefacts yet.</div>';
 
@@ -5455,8 +5456,38 @@ function wireAgentDetail(a) {
         const name = b.getAttribute('data-name');
         window.open(api('/api/agents/' + encodeURIComponent(a.id) + '/artefact/' + encodeURIComponent(name)), '_blank');
     });
+    document.querySelectorAll('.agent-art-copy').forEach(b => b.onclick = async () => {
+        try {
+            const r = await fetch(api('/api/agents/' + encodeURIComponent(a.id) + '/artefact/' + encodeURIComponent(b.getAttribute('data-name'))));
+            const ok = await copyTextToClipboard(await r.text());
+            const prev = b.textContent;
+            b.textContent = ok ? 'copied ✓' : 'copy failed';
+            setTimeout(() => { b.textContent = prev; }, 1200);
+        } catch (e) {}
+    });
     document.querySelectorAll('.agent-art-dl').forEach(b => b.onclick = () =>
         downloadAgentArtefact(a.id, b.getAttribute('data-name')));
+}
+
+/** Copy text to the clipboard, falling back to execCommand for non-secure (http) remote clients. */
+async function copyTextToClipboard(text) {
+    try {
+        if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(text);
+            return true;
+        }
+    } catch (e) { /* fall through to the legacy path */ }
+    try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus(); ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return ok;
+    } catch (e) { return false; }
 }
 
 async function downloadAgentArtefact(id, name) {

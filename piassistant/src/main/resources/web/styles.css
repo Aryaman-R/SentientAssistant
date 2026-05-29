@@ -3770,7 +3770,7 @@ body {
 }
 .agent-artefact-name { flex: 1; color: var(--text-primary); }
 .agent-artefact-bytes { color: var(--text-muted); font-size: 11px; }
-.agent-art-view, .agent-art-dl {
+.agent-art-view, .agent-art-dl, .agent-art-copy {
     background: none;
     border: 1px solid var(--border-medium);
     color: var(--text-secondary);
@@ -3780,7 +3780,7 @@ body {
     border-radius: 4px;
     cursor: pointer;
 }
-.agent-art-view:hover, .agent-art-dl:hover { border-color: var(--accent-amber); color: var(--accent-amber); }
+.agent-art-view:hover, .agent-art-dl:hover, .agent-art-copy:hover { border-color: var(--accent-amber); color: var(--accent-amber); }
 
 .agent-log { margin-top: 18px; }
 .agent-log > summary { font-size: 11px; color: var(--text-muted); cursor: pointer; letter-spacing: 1px; text-transform: uppercase; }
