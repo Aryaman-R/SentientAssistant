@@ -71,6 +71,7 @@ function openPanel(name) {
     if (name === 'sleep') startSleepClock();
     if (name === 'spotify') initSpotifyPanel();
     if (name === 'memory') { try { refreshMemory(); } catch (e) {} }
+    if (name === 'agents') { try { refreshAgents(); } catch (e) {} }
 }
 
 function closePanel(name) {
@@ -852,6 +853,9 @@ function handleWSMessage(msg) {
         case 'command':
             executeCommand(msg.action, msg.param);
             break;
+        case 'agent_update':
+            if (activePanels.has('agents')) scheduleAgentRefresh();
+            break;
         case 'web_record':
             // Only honor auto-mic continuation if the user is on the VOICE tab. On HOME
             // (push-to-talk) and other tabs we want full silence between turns.
@@ -1143,6 +1147,15 @@ function executeCommand(action, param) {
             if (!activePanels.has('memory')) openPanel('memory');
             appendChat('system', 'System', '⚡ Switched to Memory');
             setTimeout(() => { try { refreshMemory(); } catch (e) {} }, 100);
+            break;
+        case 'SWITCH_AGENTS':
+            if (!activePanels.has('agents')) openPanel('agents');
+            break;
+        case 'SPAWN_AGENT':
+            // The server already created the agent; just surface it and open the panel.
+            if (!activePanels.has('agents')) openPanel('agents');
+            appendChat('system', 'System', `⚡ Agent started${param ? ': ' + param : ''}.`);
+            setTimeout(() => { try { refreshAgents(); } catch (e) {} }, 200);
             break;
         case 'FORGET':
             // Server has already dropped the matching entries; just refresh the list
@@ -5241,6 +5254,267 @@ if (memoryPurgeBtn) {
         refreshMemory();
     });
 }
+
+
+// ═══════════════════════════════════════════════════════
+// AGENTS tab — long-running background agents (STRETCH §5)
+// ═══════════════════════════════════════════════════════
+//
+// Cards list every agent with a live status / progress / cost meter. Click one
+// to open a detail view: the plan tree (each step expandable to its output and
+// the exact prompt that produced it — the audit trail), artefacts you can view
+// or download, the final deliverable, and the event log. Progress streams in
+// over the WS `agent_update` message; we debounce-refresh so a busy agent
+// doesn't thrash the DOM.
+
+let agentSelectedId = null;
+let agentRefreshTimer = null;
+
+function scheduleAgentRefresh() {
+    clearTimeout(agentRefreshTimer);
+    agentRefreshTimer = setTimeout(() => { try { refreshAgents(); } catch (e) {} }, 250);
+}
+
+function agentStatusClass(s) { return 'ag-status ag-' + String(s || '').toLowerCase(); }
+function fmtTok(n) { return (Number(n) || 0).toLocaleString(); }
+
+function agentAgo(ts) {
+    if (!ts) return '';
+    const d = Date.now() - ts;
+    if (d < 5000) return 'just now';
+    if (d < 60000) return Math.floor(d / 1000) + 's ago';
+    if (d < 3600000) return Math.floor(d / 60000) + 'm ago';
+    if (d < 86400000) return Math.floor(d / 3600000) + 'h ago';
+    return Math.floor(d / 86400000) + 'd ago';
+}
+
+async function refreshAgents() {
+    const list = document.getElementById('agentList');
+    if (!list) return;
+    try {
+        const r = await fetch(api('/api/agents'));
+        if (!r.ok) { list.innerHTML = '<div class="agent-empty">Could not load agents (HTTP ' + r.status + ').</div>'; return; }
+        const data = await r.json();
+
+        const badge = document.getElementById('agentEngineBadge');
+        if (badge) {
+            const eng = data.engine || 'none';
+            badge.textContent = eng === 'none' ? '⚠ no LLM engine configured' : ('engine: ' + eng);
+            badge.className = 'agent-engine-badge' + (eng === 'none' ? ' bad' : '');
+        }
+
+        const agents = data.agents || [];
+        if (agents.length === 0) {
+            list.innerHTML = '<div class="agent-empty">No agents yet. Give one a goal above and it\'ll plan and work on its own.</div>';
+        } else {
+            list.innerHTML = agents.map(renderAgentCard).join('');
+            list.querySelectorAll('.agent-card').forEach(c => {
+                c.addEventListener('click', () => openAgentDetail(c.getAttribute('data-id')));
+            });
+        }
+
+        // Keep an open detail view live as progress streams in.
+        const detail = document.getElementById('agentDetail');
+        if (agentSelectedId && detail && detail.style.display !== 'none') {
+            openAgentDetail(agentSelectedId, true);
+        }
+    } catch (e) {
+        list.innerHTML = '<div class="agent-empty">Backend unreachable.</div>';
+    }
+}
+
+function renderAgentCard(a) {
+    const pct = a.totalSteps > 0 ? Math.round(100 * a.doneSteps / a.totalSteps) : 0;
+    return `<div class="agent-card" data-id="${escapeHtml(a.id)}">
+        <div class="agent-card-top">
+            <span class="${agentStatusClass(a.status)}">${escapeHtml(a.status || '')}</span>
+            <span class="agent-card-age">${agentAgo(a.updatedAt)}</span>
+        </div>
+        <div class="agent-card-goal">${escapeHtml(a.goal || '')}</div>
+        <div class="agent-progress"><div class="agent-progress-bar" style="width:${pct}%"></div></div>
+        <div class="agent-card-meta">
+            <span>${a.doneSteps || 0}/${a.totalSteps || 0} steps</span>
+            <span>~${fmtTok(a.tokensUsed)} tok</span>
+            <span>~$${(Number(a.costEst) || 0).toFixed(4)}</span>
+            ${a.error ? `<span class="agent-card-err" title="${escapeHtml(a.error)}">${escapeHtml(a.error)}</span>` : ''}
+        </div>
+    </div>`;
+}
+
+async function openAgentDetail(id, silent) {
+    agentSelectedId = id;
+    const detail = document.getElementById('agentDetail');
+    const list = document.getElementById('agentList');
+    if (!detail) return;
+    try {
+        const r = await fetch(api('/api/agents/' + encodeURIComponent(id)));
+        if (!r.ok) return;
+        const a = await r.json();
+        detail.innerHTML = renderAgentDetail(a);
+        detail.style.display = 'block';
+        if (list) list.style.display = 'none';
+        wireAgentDetail(a);
+    } catch (e) { /* leave previous view in place */ }
+}
+
+function renderAgentDetail(a) {
+    const steps = (a.steps || []).map((s, i) => `
+        <details class="agent-step ag-step-${String(s.status || '').toLowerCase()}"${s.status === 'RUNNING' ? ' open' : ''}>
+            <summary>
+                <span class="agent-step-num">${i + 1}</span>
+                <span class="agent-step-title">${escapeHtml(s.title || '')}</span>
+                <span class="${agentStatusClass(s.status)}">${escapeHtml(s.status || '')}</span>
+            </summary>
+            ${s.detail ? `<div class="agent-step-detail">${escapeHtml(s.detail)}</div>` : ''}
+            ${s.result
+                ? `<div class="agent-step-result">${escapeHtml(s.result)}</div>`
+                : '<div class="agent-step-result muted">— no output yet —</div>'}
+            ${s.prompt
+                ? `<details class="agent-audit"><summary>audit · prompt sent (${fmtTok(s.tokensIn)} in / ${fmtTok(s.tokensOut)} out)</summary><pre>${escapeHtml(s.prompt)}</pre></details>`
+                : ''}
+        </details>`).join('');
+
+    const arts = (a.artefacts || []).map(art => `
+        <div class="agent-artefact">
+            <span class="agent-artefact-name">📄 ${escapeHtml(art.name || '')}</span>
+            <span class="agent-artefact-bytes">${art.bytes || 0} B</span>
+            <button class="agent-art-view" data-name="${escapeHtml(art.name || '')}">view</button>
+            <button class="agent-art-dl" data-name="${escapeHtml(art.name || '')}">download</button>
+        </div>`).join('') || '<div class="muted">No artefacts yet.</div>';
+
+    const events = (a.events || []).slice().reverse().map(e =>
+        `<div class="agent-event"><span class="agent-ev-kind ev-${escapeHtml(e.kind || '')}">${escapeHtml(e.kind || '')}</span> <span class="agent-ev-msg">${escapeHtml(e.message || '')}</span></div>`
+    ).join('');
+
+    const running = (a.status === 'RUNNING' || a.status === 'PLANNING' || a.status === 'PENDING');
+    const paused = a.status === 'PAUSED';
+    const pct = a.totalSteps > 0 ? Math.round(100 * a.doneSteps / a.totalSteps) : 0;
+
+    return `
+        <div class="agent-detail-head">
+            <button class="agent-back" id="agentBackBtn">‹ all agents</button>
+            <span class="${agentStatusClass(a.status)}">${escapeHtml(a.status || '')}</span>
+            <div class="agent-detail-actions">
+                ${running ? `<button class="agent-act cancel" id="agentCancelBtn">■ stop</button>` : ''}
+                ${paused ? `<button class="agent-act resume" id="agentResumeBtn">▸ resume</button>` : ''}
+                <button class="agent-act del" id="agentDeleteBtn">🗑 delete</button>
+            </div>
+        </div>
+        <div class="agent-detail-goal">${escapeHtml(a.goal || '')}</div>
+        <div class="agent-detail-meta">
+            <span>engine: ${escapeHtml(a.engine || '—')}</span>
+            <span>${a.doneSteps || 0}/${a.totalSteps || 0} steps</span>
+            <span>~${fmtTok(a.tokensUsed)} / ${fmtTok(a.maxTokens)} tok</span>
+            <span>~$${(Number(a.costEst) || 0).toFixed(4)}</span>
+            ${a.maxReviewRounds > 0 ? `<span title="self-critique rounds">review ${a.reviewRounds || 0}/${a.maxReviewRounds}</span>` : ''}
+        </div>
+        <div class="agent-progress"><div class="agent-progress-bar" style="width:${pct}%"></div></div>
+        ${a.error ? `<div class="agent-detail-err">${escapeHtml(a.error)}</div>` : ''}
+        ${a.summary ? `<details class="agent-summary" open><summary>Final deliverable</summary><div class="agent-summary-body">${escapeHtml(a.summary)}</div></details>` : ''}
+        <h3 class="agent-sec">Plan</h3>
+        <div class="agent-steps">${steps || '<div class="muted">Planning…</div>'}</div>
+        <h3 class="agent-sec">Artefacts</h3>
+        <div class="agent-artefacts">${arts}</div>
+        <details class="agent-log"><summary>Event log (${(a.events || []).length})</summary>${events}</details>
+    `;
+}
+
+function agentCloseDetail() {
+    agentSelectedId = null;
+    const detail = document.getElementById('agentDetail');
+    const list = document.getElementById('agentList');
+    if (detail) detail.style.display = 'none';
+    if (list) list.style.display = '';
+    refreshAgents();
+}
+
+function wireAgentDetail(a) {
+    const back = document.getElementById('agentBackBtn');
+    if (back) back.onclick = agentCloseDetail;
+
+    const cancel = document.getElementById('agentCancelBtn');
+    if (cancel) cancel.onclick = async () => {
+        try { await fetch(api('/api/agents/' + encodeURIComponent(a.id) + '/cancel'), { method: 'POST' }); } catch (e) {}
+        setTimeout(() => openAgentDetail(a.id, true), 200);
+    };
+
+    const resume = document.getElementById('agentResumeBtn');
+    if (resume) resume.onclick = async () => {
+        try { await fetch(api('/api/agents/' + encodeURIComponent(a.id) + '/resume'), { method: 'POST' }); } catch (e) {}
+        setTimeout(() => openAgentDetail(a.id, true), 200);
+    };
+
+    const del = document.getElementById('agentDeleteBtn');
+    if (del) del.onclick = async () => {
+        if (!confirm('Delete this agent and its outputs? This cannot be undone.')) return;
+        try { await fetch(api('/api/agents/' + encodeURIComponent(a.id)), { method: 'DELETE' }); } catch (e) {}
+        agentCloseDetail();
+    };
+
+    document.querySelectorAll('.agent-art-view').forEach(b => b.onclick = () => {
+        const name = b.getAttribute('data-name');
+        window.open(api('/api/agents/' + encodeURIComponent(a.id) + '/artefact/' + encodeURIComponent(name)), '_blank');
+    });
+    document.querySelectorAll('.agent-art-dl').forEach(b => b.onclick = () =>
+        downloadAgentArtefact(a.id, b.getAttribute('data-name')));
+}
+
+async function downloadAgentArtefact(id, name) {
+    try {
+        const r = await fetch(api('/api/agents/' + encodeURIComponent(id) + '/artefact/' + encodeURIComponent(name)));
+        const text = await r.text();
+        const blob = new Blob([text], { type: 'text/markdown' });
+        const url = URL.createObjectURL(blob);
+        const el = document.createElement('a');
+        el.href = url; el.download = name;
+        document.body.appendChild(el); el.click(); document.body.removeChild(el);
+        URL.revokeObjectURL(url);
+    } catch (e) {}
+}
+
+// Create-form wiring (runs once at load).
+(function wireAgentCreate() {
+    const startBtn = document.getElementById('agentStartBtn');
+    const goalEl = document.getElementById('agentGoal');
+    const adv = document.getElementById('agentAdvanced');
+    const advToggle = document.getElementById('agentAdvToggle');
+
+    if (advToggle) advToggle.onclick = () => {
+        if (adv) adv.style.display = (adv.style.display === 'none' || !adv.style.display) ? 'flex' : 'none';
+    };
+
+    if (startBtn) startBtn.onclick = async () => {
+        const goal = goalEl ? goalEl.value.trim() : '';
+        if (!goal) { if (goalEl) goalEl.focus(); return; }
+        const body = { goal };
+        const mt = parseInt(document.getElementById('agentMaxTokens') && document.getElementById('agentMaxTokens').value, 10);
+        const ms = parseInt(document.getElementById('agentMaxSteps') && document.getElementById('agentMaxSteps').value, 10);
+        const mm = parseInt(document.getElementById('agentMaxMinutes') && document.getElementById('agentMaxMinutes').value, 10);
+        const mr = parseInt(document.getElementById('agentMaxReview') && document.getElementById('agentMaxReview').value, 10);
+        if (mt > 0) body.maxTokens = mt;
+        if (ms > 0) body.maxSteps = ms;
+        if (mm > 0) body.maxMinutes = mm;
+        if (Number.isFinite(mr) && mr >= 0) body.maxReviewRounds = mr;
+        startBtn.disabled = true;
+        try {
+            const r = await fetch(api('/api/agents'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+            });
+            if (r.ok) {
+                if (goalEl) goalEl.value = '';
+                const a = await r.json();
+                refreshAgents();
+                if (a && a.id) openAgentDetail(a.id, true);
+            }
+        } catch (e) {} finally { startBtn.disabled = false; }
+    };
+
+    if (goalEl) goalEl.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && startBtn) startBtn.click();
+    });
+})();
 
 
 // ═══════════════════════════════════════════════════════
