@@ -1,6 +1,7 @@
 package com.sentient;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.sentient.service.AuthService;
 import com.sentient.service.AutomationService;
@@ -57,6 +58,13 @@ public class WebServer {
     private final AuthService auth;
     private final CredentialVault vault;
     private final SetupService setup;
+    private final com.sentient.mesh.MeshService mesh;
+    private final com.sentient.service.ChatGraphStore chatGraph;
+    private final com.sentient.service.EventLog eventLog;
+    private final com.sentient.service.BriefingService briefings;
+    private final com.sentient.service.HomeAssistantService homeAssistant;
+    private final com.sentient.service.FlashcardService cards;
+    private final com.sentient.service.PresenceService presence;
     private Listener listener;
 
     // Active WebSocket clients
@@ -67,6 +75,8 @@ public class WebServer {
     private final java.util.Map<String, WsContext> helperClients = new ConcurrentHashMap<>();
     /** Per-helper-session metadata: name, platform, capabilities. */
     private final java.util.Map<String, JsonObject> helperMeta = new ConcurrentHashMap<>();
+    /** Inbound mesh-sync sessions keyed by WS session id. */
+    private final java.util.Map<String, com.sentient.mesh.MeshSyncSession> meshSessions = new ConcurrentHashMap<>();
     /** One-shot listeners for VIEW_DEVICE / screen_frame round-trips, keyed by requestId. */
     private final java.util.Map<String, java.util.concurrent.CompletableFuture<String>> pendingScreenCaptures =
             new ConcurrentHashMap<>();
@@ -92,6 +102,22 @@ public class WebServer {
         this.auth = new AuthService();
         this.vault = new CredentialVault();
         this.setup = new SetupService(this.openClawConfig);
+        // Mesh layer — Phase 1 is read-only (peer-list persistence + UI info).
+        // ProfileManager owns the ReplicatedDoc that backs replicated state.
+        this.mesh = new com.sentient.mesh.MeshService(
+                ProfileManager.getInstance().replicatedDoc(),
+                new com.sentient.mesh.PeerRegistry());
+        // STRETCH §14: Conversation DAG. Per-master, never replicates.
+        this.chatGraph = new com.sentient.service.ChatGraphStore();
+        // STRETCH §7: event log + scheduled briefings. Per-master, never replicates.
+        this.eventLog = new com.sentient.service.EventLog();
+        this.briefings = new com.sentient.service.BriefingService(this::broadcast);
+        // STRETCH §8: optional Home Assistant integration.
+        this.homeAssistant = new com.sentient.service.HomeAssistantService();
+        // STRETCH §12: spaced-repetition flashcards.
+        this.cards = new com.sentient.service.FlashcardService();
+        // STRETCH §1: ambient room awareness (browser channel only for v1).
+        this.presence = new com.sentient.service.PresenceService();
 
         this.app = Javalin.create(config -> {
             config.staticFiles.add("/web", Location.CLASSPATH);
@@ -120,6 +146,27 @@ public class WebServer {
         app.start(PORT);
         System.out.println("[WebServer] Running at http://localhost:" + PORT);
 
+        // Start the mesh maintenance loop: every paired peer in the registry
+        // gets a periodic dial; once an outbound link is up the broadcaster
+        // fans local ops out over it.
+        mesh.startMaintenance();
+
+        // Phase 4: mDNS auto-discovery. We can only build this after start()
+        // because we need to know the actual listening port. mDNS init is
+        // best-effort: a failure (Docker, no multicast, weird firewall) just
+        // leaves discovery disabled.
+        try {
+            com.sentient.mesh.MeshDiscovery disc = new com.sentient.mesh.MeshDiscovery(
+                    mesh.masterId(), PORT);
+            mesh.setDiscovery(disc);
+            disc.start();
+        } catch (Exception e) {
+            System.err.println("[WebServer] mDNS discovery setup failed: " + e.getMessage());
+        }
+
+        // STRETCH §7: kick the briefing scheduler.
+        briefings.start();
+
         // Open browser automatically
         try {
             String os = System.getProperty("os.name").toLowerCase();
@@ -136,6 +183,11 @@ public class WebServer {
         if (listener != null)
             listener.stop();
         TextToSpeech.shutdown();
+        if (mesh.discovery() != null) {
+            try { mesh.discovery().stop(); } catch (Exception ignored) {}
+        }
+        mesh.stopMaintenance();
+        briefings.stop();
         app.stop();
     }
 
@@ -275,11 +327,36 @@ public class WebServer {
                 }
                 clients.add(ctx);
                 System.out.println("[WS] Client connected: " + ctx.sessionId());
+                // Phase 3 failover seed: tell the browser about us + every
+                // paired peer so it can fall back when this master goes down.
+                try {
+                    JsonObject meshHello = new JsonObject();
+                    meshHello.addProperty("type", "mesh_peers");
+                    meshHello.addProperty("self", mesh.masterId());
+                    JsonArray peers = new JsonArray();
+                    // Always include self as the first peer so the browser has a
+                    // canonical record of who it's bound to.
+                    JsonObject selfPeer = new JsonObject();
+                    selfPeer.addProperty("masterId", mesh.masterId());
+                    selfPeer.addProperty("url", "");
+                    selfPeer.addProperty("isSelf", true);
+                    peers.add(selfPeer);
+                    for (com.sentient.mesh.PeerRegistry.Peer p : mesh.registry().sortedByMasterId()) {
+                        JsonObject pj = p.toPublicJson();
+                        pj.addProperty("isSelf", false);
+                        peers.add(pj);
+                    }
+                    meshHello.add("peers", peers);
+                    ctx.send(meshHello.toString());
+                } catch (Exception e) {
+                    System.err.println("[WS] Failed to send mesh_peers hello: " + e.getMessage());
+                }
             });
 
             ws.onClose(ctx -> {
                 clients.remove(ctx);
                 deviceMeta.remove(ctx.sessionId());
+                presence.onDeviceDisconnected(ctx.sessionId());
                 System.out.println("[WS] Client disconnected: " + ctx.sessionId());
             });
 
@@ -335,8 +412,19 @@ public class WebServer {
                         meta.addProperty("name", msg.has("name") ? msg.get("name").getAsString() : "Device");
                         meta.addProperty("platform", msg.has("platform") ? msg.get("platform").getAsString() : "");
                         if (msg.has("capabilities")) meta.add("capabilities", msg.get("capabilities"));
+                        // STRETCH §1: pick up room / owner hints if the browser
+                        // sent them (saved in localStorage on previous SET_ROOM calls).
+                        String room = msg.has("room") ? msg.get("room").getAsString() : "";
+                        String owner = msg.has("owner") ? msg.get("owner").getAsString() : "";
+                        if (!room.isEmpty()) meta.addProperty("room", room);
+                        if (!owner.isEmpty()) meta.addProperty("owner", owner);
                         meta.addProperty("lastSeen", System.currentTimeMillis());
                         deviceMeta.put(ctx.sessionId(), meta);
+                        presence.onDeviceConnected(ctx.sessionId(),
+                                owner.isEmpty()
+                                        ? (meta.has("name") ? meta.get("name").getAsString() : "guest")
+                                        : owner,
+                                room);
                         // Broadcast device list update so every tab sees the new device
                         broadcastDeviceList();
                         break;
@@ -470,6 +558,38 @@ public class WebServer {
                     }
                 } catch (Exception e) {
                     System.err.println("[Helper] message parse error: " + e.getMessage());
+                }
+            });
+        });
+
+        // ── Mesh-sync WS (STRETCH §9, Phase 2) ─────────────────
+        // Master-to-master only — never speaks to browsers. Authentication is
+        // HMAC-based via the per-peer key stored in PeerRegistry; no shared
+        // password gate here because the HMAC itself is the access control.
+        app.ws("/mesh-sync", ws -> {
+            ws.onConnect(ctx -> {
+                com.sentient.mesh.MeshSyncSession sess = new com.sentient.mesh.MeshSyncSession(
+                        mesh,
+                        out -> {
+                            try { ctx.send(out.toString()); }
+                            catch (Exception ignored) {}
+                        });
+                meshSessions.put(ctx.sessionId(), sess);
+                System.out.println("[mesh-sync] inbound connected: " + ctx.sessionId());
+            });
+            ws.onClose(ctx -> {
+                com.sentient.mesh.MeshSyncSession sess = meshSessions.remove(ctx.sessionId());
+                if (sess != null) sess.close();
+                System.out.println("[mesh-sync] inbound closed: " + ctx.sessionId());
+            });
+            ws.onMessage(ctx -> {
+                com.sentient.mesh.MeshSyncSession sess = meshSessions.get(ctx.sessionId());
+                if (sess == null) return;
+                try {
+                    JsonObject m = gson.fromJson(ctx.message(), JsonObject.class);
+                    sess.onMessage(m);
+                } catch (Exception e) {
+                    System.err.println("[mesh-sync] parse error: " + e.getMessage());
                 }
             });
         });
@@ -618,6 +738,16 @@ public class WebServer {
         // Empty when nothing scores high enough, so injection is a no-op.
         String memoryBlock = memory.buildPromptBlock(text, 5);
 
+        // STRETCH §1: prepend a one-line ambient presence summary so the LLM
+        // knows who's home + where they are when answering "is anyone in the
+        // office?", "ask Maya about dinner", etc.
+        String presenceLine = presence.systemPromptLine();
+        if (!presenceLine.isEmpty()) {
+            memoryBlock = (memoryBlock == null ? "" : memoryBlock)
+                    + (memoryBlock != null && !memoryBlock.isEmpty() ? "\n\n" : "")
+                    + "## Presence\n" + presenceLine;
+        }
+
         if ("local".equals(chosen)) {
             if (localLlm.isUp()) {
                 future = localLlm.processCommand(text, modelOverride, imageBase64, fileName, fileType, memoryBlock);
@@ -649,6 +779,14 @@ public class WebServer {
         final String engineLabel = chosen;
         memory.remember("chat", "user", text, "engine:" + engineLabel);
 
+        // STRETCH §14: append the user turn to the chat DAG so future "branch
+        // from here" / "audit" actions have a stable handle.
+        java.util.List<String> attachments = new java.util.ArrayList<>();
+        if (fileName != null && !fileName.isEmpty()) attachments.add(fileName);
+        if (imageBase64 != null && !imageBase64.isEmpty()) attachments.add("image");
+        final String userNodeId = chatGraph.append(currentSessionId.isEmpty() ? "default" : currentSessionId,
+                "user", text, null, null, attachments, null);
+
         future.thenAccept(response -> {
             List<String[]> commands = extractCommands(response);
             String cleanResponse = CMD_PATTERN.matcher(response).replaceAll("").trim()
@@ -657,6 +795,14 @@ public class WebServer {
             // Capture the assistant turn too, so retrieval can surface both sides.
             if (!cleanResponse.isEmpty()) {
                 memory.remember("chat", "assistant", cleanResponse, "engine:" + engineLabel);
+            }
+
+            // STRETCH §14: append the assistant turn to the chat DAG.
+            if (!cleanResponse.isEmpty()) {
+                java.util.List<String> toolNames = new java.util.ArrayList<>();
+                for (String[] c : commands) toolNames.add(c[0]);
+                chatGraph.append(currentSessionId.isEmpty() ? "default" : currentSessionId,
+                        "assistant", cleanResponse, engineLabel, toolNames, null, userNodeId);
             }
 
             // Check if AI wants to continue conversation
@@ -719,6 +865,78 @@ public class WebServer {
                     cmdMsg.addProperty("type", "command");
                     cmdMsg.addProperty("action", "ADD_EVENT");
                     cmdMsg.addProperty("param", evTitle);
+                    broadcast(cmdMsg);
+                    continue;
+                }
+
+                // STRETCH §1: SET_ROOM tags the speaker's session with a room.
+                if ("SET_ROOM".equals(cmd[0]) && cmd[1] != null) {
+                    String room = cmd[1].trim();
+                    String sid = currentSessionId == null || currentSessionId.isEmpty()
+                            ? "default" : currentSessionId;
+                    presence.setRoomForDevice(sid, room);
+                    JsonObject cmdMsg = new JsonObject();
+                    cmdMsg.addProperty("type", "command");
+                    cmdMsg.addProperty("action", "SET_ROOM");
+                    cmdMsg.addProperty("param", room);
+                    cmdMsg.addProperty("success", true);
+                    broadcast(cmdMsg);
+                    continue;
+                }
+
+                // STRETCH §1: WHO_IS_HERE returns the current presence snapshot.
+                if ("WHO_IS_HERE".equals(cmd[0])) {
+                    String room = cmd[1] == null ? "" : cmd[1].trim();
+                    JsonObject cmdMsg = new JsonObject();
+                    cmdMsg.addProperty("type", "command");
+                    cmdMsg.addProperty("action", "WHO_IS_HERE");
+                    cmdMsg.addProperty("param", room);
+                    JsonArray arr = new JsonArray();
+                    if (room.isEmpty()) {
+                        for (com.sentient.service.PresenceService.PresenceRecord r : presence.snapshot()) arr.add(r.toJson());
+                    } else {
+                        for (com.sentient.service.PresenceService.PresenceRecord r : presence.whoIsInRoom(room)) arr.add(r.toJson());
+                    }
+                    cmdMsg.add("records", arr);
+                    broadcast(cmdMsg);
+                    continue;
+                }
+
+                // Handle DEVICE server-side (STRETCH §8 — Home Assistant)
+                // Tag shape: [CMD:DEVICE:<entity_id>:<action>:<arg>]
+                // The 4-piece "arg" is optional (e.g. brightness for dim).
+                if ("DEVICE".equals(cmd[0]) && cmd[1] != null) {
+                    String[] parts = cmd[1].split(":", 4);
+                    String entityId = parts.length > 0 ? parts[0].trim() : "";
+                    String action = parts.length > 1 ? parts[1].trim() : "turn_on";
+                    String arg = parts.length > 2 ? parts[2].trim() : "";
+                    JsonObject args = new JsonObject();
+                    if (!arg.isEmpty()) {
+                        // Try numeric first (brightness 0-100, temperature, etc.)
+                        try {
+                            args.addProperty("brightness_pct", Integer.parseInt(arg));
+                        } catch (NumberFormatException nfe) {
+                            args.addProperty("value", arg);
+                        }
+                    }
+                    JsonObject cmdMsg = new JsonObject();
+                    cmdMsg.addProperty("type", "command");
+                    cmdMsg.addProperty("action", "DEVICE");
+                    cmdMsg.addProperty("param", entityId + " · " + action);
+                    if (!homeAssistant.isConfigured()) {
+                        cmdMsg.addProperty("success", false);
+                        cmdMsg.addProperty("message", "Home Assistant not configured.");
+                        broadcast(cmdMsg);
+                        continue;
+                    }
+                    try {
+                        JsonObject result = homeAssistant.callService(entityId, action, args);
+                        cmdMsg.addProperty("success", result.has("success") && result.get("success").getAsBoolean());
+                        if (result.has("error")) cmdMsg.addProperty("message", result.get("error").getAsString());
+                    } catch (Exception e) {
+                        cmdMsg.addProperty("success", false);
+                        cmdMsg.addProperty("message", e.getMessage() == null ? "error" : e.getMessage());
+                    }
                     broadcast(cmdMsg);
                     continue;
                 }
@@ -2268,6 +2486,401 @@ public class WebServer {
             ctx.contentType("application/json");
         });
 
+        // ── Mesh (STRETCH §9) Endpoints ─────────────────────────
+        app.get("/api/mesh/info", ctx -> {
+            ctx.result(mesh.infoJson().toString());
+            ctx.contentType("application/json");
+        });
+
+        // Initiator: generate a 6-word pairing phrase that the joiner will
+        // type on its side. Phrase expires in 60 s; pending state is
+        // in-memory only.
+        app.post("/api/mesh/pair/start", ctx -> {
+            String phrase = mesh.generatePairingPhrase();
+            JsonObject out = new JsonObject();
+            out.addProperty("phrase", phrase);
+            out.addProperty("expiresMs", System.currentTimeMillis()
+                    + com.sentient.mesh.PeerRegistry.PAIRING_WINDOW_MS);
+            ctx.result(out.toString());
+            ctx.contentType("application/json");
+        });
+
+        // Joiner: take a host:port + phrase, dial the initiator's
+        // /mesh-sync, run the handshake, do one round of sync.
+        app.post("/api/mesh/pair/redeem", ctx -> {
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            String host = getStr(body, "host", "").trim();
+            String phrase = getStr(body, "phrase", "").trim();
+            if (host.isEmpty() || phrase.isEmpty()) {
+                ctx.status(400).result("{\"error\":\"host and phrase required\"}");
+                ctx.contentType("application/json");
+                return;
+            }
+            String url = host.startsWith("ws://") || host.startsWith("wss://")
+                    ? (host.endsWith("/mesh-sync") ? host : host + "/mesh-sync")
+                    : "ws://" + host + "/mesh-sync";
+            try {
+                com.sentient.mesh.MeshSyncClient client = new com.sentient.mesh.MeshSyncClient(
+                        mesh, java.net.URI.create(url));
+                com.sentient.mesh.MeshSyncClient.Result res = client.pairWith(phrase)
+                        .get(30, java.util.concurrent.TimeUnit.SECONDS);
+                JsonObject out = new JsonObject();
+                out.addProperty("success", res.success);
+                if (res.remoteMasterId != null) out.addProperty("peerMasterId", res.remoteMasterId);
+                out.addProperty("opsReceived", res.opsReceived);
+                out.addProperty("opsSent", res.opsSent);
+                if (!res.success) {
+                    out.addProperty("errorCode", res.errorCode == null ? "unknown" : res.errorCode);
+                    out.addProperty("errorMessage", res.errorMessage == null ? "" : res.errorMessage);
+                    ctx.status(400);
+                }
+                ctx.result(out.toString());
+                ctx.contentType("application/json");
+            } catch (Exception e) {
+                ctx.status(500).result("{\"error\":\"" + (e.getMessage() == null ? "exception" : e.getMessage()).replace("\"", "'") + "\"}");
+                ctx.contentType("application/json");
+            }
+        });
+
+        // Trigger an authenticated re-sync with an already-paired peer
+        // (using stored HMAC key). Returns op counts.
+        app.post("/api/mesh/sync/{peerMasterId}", ctx -> {
+            String peerId = ctx.pathParam("peerMasterId");
+            com.sentient.mesh.PeerRegistry.Peer peer = mesh.registry().get(peerId);
+            if (peer == null) {
+                ctx.status(404).result("{\"error\":\"unknown peer\"}");
+                return;
+            }
+            if (peer.url == null || peer.url.isEmpty()) {
+                ctx.status(400).result("{\"error\":\"peer has no stored url\"}");
+                return;
+            }
+            try {
+                com.sentient.mesh.MeshSyncClient client = new com.sentient.mesh.MeshSyncClient(
+                        mesh, java.net.URI.create(peer.url));
+                com.sentient.mesh.MeshSyncClient.Result res = client.connectAuthenticated(peerId)
+                        .get(30, java.util.concurrent.TimeUnit.SECONDS);
+                JsonObject out = new JsonObject();
+                out.addProperty("success", res.success);
+                out.addProperty("opsReceived", res.opsReceived);
+                out.addProperty("opsSent", res.opsSent);
+                if (!res.success) {
+                    out.addProperty("errorCode", res.errorCode == null ? "unknown" : res.errorCode);
+                    out.addProperty("errorMessage", res.errorMessage == null ? "" : res.errorMessage);
+                    ctx.status(400);
+                }
+                ctx.result(out.toString());
+                ctx.contentType("application/json");
+            } catch (Exception e) {
+                ctx.status(500).result("{\"error\":\"" + (e.getMessage() == null ? "exception" : e.getMessage()).replace("\"", "'") + "\"}");
+            }
+        });
+
+        // Remove a peer.
+        app.delete("/api/mesh/peers/{peerMasterId}", ctx -> {
+            String peerId = ctx.pathParam("peerMasterId");
+            boolean removed = mesh.registry().remove(peerId);
+            JsonObject out = new JsonObject();
+            out.addProperty("success", removed);
+            ctx.status(removed ? 200 : 404).result(out.toString());
+            ctx.contentType("application/json");
+        });
+
+        // ── Presence (STRETCH §1) Endpoints ─────────────────
+        app.get("/api/presence", ctx -> {
+            JsonObject o = presence.toJson();
+            o.addProperty("summary", presence.systemPromptLine());
+            ctx.result(o.toString()); ctx.contentType("application/json");
+        });
+        app.put("/api/presence", ctx -> {
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            String deviceId = getStr(body, "deviceId", "");
+            String person = getStr(body, "person", "");
+            String room = getStr(body, "room", "");
+            if (deviceId.isEmpty()) {
+                ctx.status(400).result("{\"error\":\"deviceId required\"}");
+                return;
+            }
+            presence.setManual(deviceId, person, room);
+            ctx.result(presence.toJson().toString());
+            ctx.contentType("application/json");
+        });
+        app.delete("/api/presence/{deviceId}", ctx -> {
+            presence.onDeviceDisconnected(ctx.pathParam("deviceId"));
+            ctx.result("{\"success\":true}"); ctx.contentType("application/json");
+        });
+
+        // ── Flashcards (STRETCH §12) Endpoints ──────────────
+        app.get("/api/cards", ctx -> {
+            JsonObject out = new JsonObject();
+            JsonArray arr = new JsonArray();
+            for (com.sentient.service.FlashcardService.Card c : cards.all()) arr.add(c.toJson());
+            out.add("cards", arr);
+            for (java.util.Map.Entry<String, Object> e : cards.diagnostics().entrySet()) {
+                Object v = e.getValue();
+                if (v instanceof Number n) out.addProperty(e.getKey(), n);
+                else out.addProperty(e.getKey(), v == null ? "" : v.toString());
+            }
+            ctx.result(out.toString()); ctx.contentType("application/json");
+        });
+        app.get("/api/cards/due", ctx -> {
+            JsonObject out = new JsonObject();
+            JsonArray arr = new JsonArray();
+            for (com.sentient.service.FlashcardService.Card c : cards.dueToday()) arr.add(c.toJson());
+            out.add("cards", arr);
+            out.addProperty("count", arr.size());
+            ctx.result(out.toString()); ctx.contentType("application/json");
+        });
+        app.get("/api/cards/decks", ctx -> {
+            JsonObject out = new JsonObject();
+            JsonArray arr = new JsonArray();
+            for (String d : cards.deckNames()) arr.add(d);
+            out.add("decks", arr);
+            ctx.result(out.toString()); ctx.contentType("application/json");
+        });
+        app.post("/api/cards", ctx -> {
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            String front = getStr(body, "front", "").trim();
+            String back = getStr(body, "back", "").trim();
+            String deck = getStr(body, "deck", "default");
+            String source = getStr(body, "source", "");
+            if (front.isEmpty() || back.isEmpty()) {
+                ctx.status(400).result("{\"error\":\"front and back required\"}");
+                return;
+            }
+            com.sentient.service.FlashcardService.Card c = cards.add(front, back, deck, source);
+            ctx.status(201).result(c.toJson().toString());
+            ctx.contentType("application/json");
+        });
+        app.delete("/api/cards/{id}", ctx -> {
+            boolean ok = cards.remove(ctx.pathParam("id"));
+            ctx.status(ok ? 200 : 404).result("{\"success\":" + ok + "}");
+            ctx.contentType("application/json");
+        });
+        app.post("/api/cards/{id}/review", ctx -> {
+            String id = ctx.pathParam("id");
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            int quality = body.has("quality") ? body.get("quality").getAsInt() : 3;
+            com.sentient.service.FlashcardService.Card c = cards.review(id, quality);
+            if (c == null) {
+                ctx.status(404).result("{\"error\":\"unknown card\"}");
+                return;
+            }
+            ctx.result(c.toJson().toString()); ctx.contentType("application/json");
+        });
+
+        // ── Home Assistant (STRETCH §8) Endpoints ───────────
+        app.get("/api/homeassistant/config", ctx -> {
+            ctx.result(homeAssistant.publicConfig().toString());
+            ctx.contentType("application/json");
+        });
+        app.put("/api/homeassistant/config", ctx -> {
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            String url = body.has("baseUrl") ? body.get("baseUrl").getAsString() : null;
+            String tok = body.has("token") ? body.get("token").getAsString() : null;
+            homeAssistant.setConfig(url, tok);
+            ctx.result(homeAssistant.publicConfig().toString());
+            ctx.contentType("application/json");
+        });
+        app.delete("/api/homeassistant/config", ctx -> {
+            homeAssistant.clear();
+            ctx.result("{\"success\":true}");
+            ctx.contentType("application/json");
+        });
+        app.get("/api/homeassistant/ping", ctx -> {
+            ctx.result(homeAssistant.ping().toString());
+            ctx.contentType("application/json");
+        });
+        app.get("/api/homeassistant/devices", ctx -> {
+            try {
+                JsonObject out = new JsonObject();
+                JsonArray arr = new JsonArray();
+                for (JsonObject d : homeAssistant.listDevices()) arr.add(d);
+                out.add("devices", arr);
+                out.addProperty("count", arr.size());
+                ctx.result(out.toString());
+                ctx.contentType("application/json");
+            } catch (Exception e) {
+                ctx.status(500).result("{\"error\":\""
+                        + (e.getMessage() == null ? "exception" : e.getMessage()).replace("\"", "'") + "\"}");
+                ctx.contentType("application/json");
+            }
+        });
+        app.post("/api/homeassistant/call", ctx -> {
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            String entityId = getStr(body, "entity_id", "");
+            String action = getStr(body, "action", "");
+            JsonObject args = body.has("args") && body.get("args").isJsonObject()
+                    ? body.getAsJsonObject("args")
+                    : new JsonObject();
+            if (body.has("confirmed")) args.addProperty("confirmed", body.get("confirmed").getAsBoolean());
+            try {
+                JsonObject result = homeAssistant.callService(entityId, action, args);
+                int status = result.has("success") && result.get("success").getAsBoolean() ? 200 : 400;
+                ctx.status(status).result(result.toString());
+                ctx.contentType("application/json");
+            } catch (Exception e) {
+                ctx.status(500).result("{\"error\":\""
+                        + (e.getMessage() == null ? "exception" : e.getMessage()).replace("\"", "'") + "\"}");
+                ctx.contentType("application/json");
+            }
+        });
+
+        // ── Briefings (STRETCH §7) Endpoints ────────────────
+        app.get("/api/briefings", ctx -> {
+            JsonObject out = new JsonObject();
+            JsonArray arr = new JsonArray();
+            for (com.sentient.service.BriefingService.Briefing b : briefings.list()) {
+                arr.add(b.toJson());
+            }
+            out.add("briefings", arr);
+            out.addProperty("quietStart", briefings.quietStart());
+            out.addProperty("quietEnd", briefings.quietEnd());
+            ctx.result(out.toString()); ctx.contentType("application/json");
+        });
+        app.post("/api/briefings", ctx -> {
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            String name = getStr(body, "name", "Briefing");
+            String time = getStr(body, "time", "07:30");
+            String template = getStr(body, "template", "Hello {{username}}.");
+            java.util.Set<java.time.DayOfWeek> days = new java.util.LinkedHashSet<>();
+            if (body.has("days") && body.get("days").isJsonArray()) {
+                for (var el : body.getAsJsonArray("days")) {
+                    try { days.add(java.time.DayOfWeek.valueOf(el.getAsString().toUpperCase())); }
+                    catch (Exception ignored) {}
+                }
+            }
+            com.sentient.service.BriefingService.Briefing b = briefings.add(name, time, days, template);
+            ctx.status(201).result(b.toJson().toString()); ctx.contentType("application/json");
+        });
+        app.put("/api/briefings/{id}", ctx -> {
+            String id = ctx.pathParam("id");
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            java.util.Set<java.time.DayOfWeek> days = null;
+            if (body.has("days") && body.get("days").isJsonArray()) {
+                days = new java.util.LinkedHashSet<>();
+                for (var el : body.getAsJsonArray("days")) {
+                    try { days.add(java.time.DayOfWeek.valueOf(el.getAsString().toUpperCase())); }
+                    catch (Exception ignored) {}
+                }
+            }
+            boolean ok = briefings.update(id,
+                    body.has("name") ? body.get("name").getAsString() : null,
+                    body.has("time") ? body.get("time").getAsString() : null,
+                    days,
+                    body.has("template") ? body.get("template").getAsString() : null,
+                    body.has("enabled") ? body.get("enabled").getAsBoolean() : null);
+            ctx.status(ok ? 200 : 404).result("{\"success\":" + ok + "}");
+            ctx.contentType("application/json");
+        });
+        app.delete("/api/briefings/{id}", ctx -> {
+            String id = ctx.pathParam("id");
+            boolean ok = briefings.remove(id);
+            ctx.status(ok ? 200 : 404).result("{\"success\":" + ok + "}");
+            ctx.contentType("application/json");
+        });
+        app.post("/api/briefings/{id}/preview", ctx -> {
+            String id = ctx.pathParam("id");
+            boolean ok = briefings.firePreview(id);
+            ctx.status(ok ? 200 : 404).result("{\"success\":" + ok + "}");
+            ctx.contentType("application/json");
+        });
+        app.put("/api/briefings/quiet", ctx -> {
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            briefings.setQuietHours(getStr(body, "start", "23:00"), getStr(body, "end", "07:00"));
+            ctx.result("{\"success\":true,\"start\":\"" + briefings.quietStart()
+                    + "\",\"end\":\"" + briefings.quietEnd() + "\"}");
+            ctx.contentType("application/json");
+        });
+
+        // ── Chat-graph (STRETCH §14) Endpoints ──────────────
+        // List every node (small responses; we don't paginate yet — this
+        // file is one user's lifetime of chat, small enough to fit).
+        app.get("/api/chat/graph", ctx -> {
+            JsonObject out = new JsonObject();
+            JsonArray arr = new JsonArray();
+            for (JsonObject n : chatGraph.all()) arr.add(n);
+            out.add("nodes", arr);
+            for (java.util.Map.Entry<String, Object> e : chatGraph.diagnostics().entrySet()) {
+                Object v = e.getValue();
+                if (v instanceof Number n) out.addProperty(e.getKey(), n);
+                else out.addProperty(e.getKey(), v == null ? "" : v.toString());
+            }
+            ctx.result(out.toString());
+            ctx.contentType("application/json");
+        });
+        // Audit a single node — node body + full path from root.
+        app.get("/api/chat/graph/audit/{id}", ctx -> {
+            String id = ctx.pathParam("id");
+            JsonObject node = chatGraph.get(id);
+            if (node == null) {
+                ctx.status(404).result("{\"error\":\"unknown node\"}");
+                return;
+            }
+            JsonObject out = new JsonObject();
+            out.add("node", node);
+            JsonArray path = new JsonArray();
+            for (JsonObject n : chatGraph.pathToHead(id)) path.add(n);
+            out.add("path", path);
+            ctx.result(out.toString());
+            ctx.contentType("application/json");
+        });
+        // Branch from a node: set this session's head to that node, so the
+        // next chat turn forks from there instead of the current leaf.
+        app.post("/api/chat/graph/branch/{id}", ctx -> {
+            String id = ctx.pathParam("id");
+            String sid = currentSessionId.isEmpty() ? "default" : currentSessionId;
+            boolean ok = chatGraph.setHead(sid, id);
+            JsonObject out = new JsonObject();
+            out.addProperty("success", ok);
+            out.addProperty("head", chatGraph.headFor(sid));
+            ctx.status(ok ? 200 : 404).result(out.toString());
+            ctx.contentType("application/json");
+        });
+
+        // Phase 4: list mDNS-discovered masters on the LAN. The UI's
+        // "DISCOVERED" section refreshes this and offers one-click PAIR.
+        app.get("/api/mesh/discovered", ctx -> {
+            JsonObject out = new JsonObject();
+            JsonArray arr = new JsonArray();
+            com.sentient.mesh.MeshDiscovery disc = mesh.discovery();
+            if (disc != null) {
+                for (com.sentient.mesh.MeshDiscovery.Discovered d : disc.snapshot()) {
+                    // Skip peers we've already paired with — UI shows them in
+                    // the paired list with a live/offline dot instead.
+                    if (d.masterId != null && !d.masterId.isEmpty()
+                            && mesh.registry().get(d.masterId) != null) {
+                        continue;
+                    }
+                    JsonObject o = new JsonObject();
+                    o.addProperty("masterId", d.masterId);
+                    o.addProperty("name", d.name);
+                    o.addProperty("host", d.host);
+                    o.addProperty("port", d.port);
+                    o.addProperty("lastSeenMs", d.lastSeenMs);
+                    o.addProperty("wsUrl", d.wsUrl);
+                    arr.add(o);
+                }
+                out.addProperty("running", disc.isRunning());
+                if (disc.lastError() != null) out.addProperty("error", disc.lastError());
+            } else {
+                out.addProperty("running", false);
+                out.addProperty("error", "discovery not initialised");
+            }
+            out.add("discovered", arr);
+            ctx.result(out.toString());
+            ctx.contentType("application/json");
+        });
+
         // Update event
         app.put("/api/calendar/events/{id}", ctx -> {
             String id = ctx.pathParam("id");
@@ -2396,7 +3009,32 @@ public class WebServer {
 
     // ── Broadcast to all WS clients ─────────────────────
 
+    /**
+     * Monotonic per-master broadcast sequence. Increments on every {@link #broadcast}
+     * call. Browsers use this in combination with {@code origin_master_id} to dedupe
+     * messages when they're connected to multiple masters during Phase 3 failover.
+     */
+    private final java.util.concurrent.atomic.AtomicLong broadcastSeq =
+            new java.util.concurrent.atomic.AtomicLong(0);
+
     private void broadcast(JsonObject msg) {
+        // Phase 2 footprint: every browser-bound broadcast carries the origin
+        // master id + a per-master seq. Phase 3 uses these to dedupe when a
+        // browser is briefly connected to two paired masters.
+        if (msg != null && !msg.has("origin_master_id")) {
+            msg.addProperty("origin_master_id", mesh.masterId());
+        }
+        if (msg != null && !msg.has("origin_seq")) {
+            msg.addProperty("origin_seq", broadcastSeq.incrementAndGet());
+        }
+        // STRETCH §7: record everything to the durable event log so the
+        // briefing engine has a training corpus.
+        if (msg != null && msg.has("type") && eventLog != null) {
+            try {
+                String t = msg.get("type").getAsString();
+                eventLog.log(t, msg);
+            } catch (Exception ignored) {}
+        }
         String json = msg.toString();
         clients.removeIf(ctx -> {
             try {

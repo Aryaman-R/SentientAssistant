@@ -286,6 +286,86 @@ function getMasterHttpBase() {
 // fetch('/api/...') whenever the master server may live on a different host.
 window.api = function api(path) { return getMasterHttpBase() + path; };
 
+// ── Mesh failover state (STRETCH §9 Phase 3) ─────────────
+// Cached list of paired peers (last-known mesh_peers payload). Used by the
+// failover walker when the current master keeps refusing connections.
+const MESH_PEERS_KEY = 'sentient_meshPeers';
+const MESH_BOUND_KEY = 'sentient_boundMaster';
+let consecutiveFailures = 0;
+/** LRU-ish dedup for incoming WS messages keyed by `${origin_master_id}:${origin_seq}`. */
+const seenBroadcasts = new Map();
+const SEEN_MAX = 512;
+
+function loadCachedPeers() {
+    try { return JSON.parse(localStorage.getItem(MESH_PEERS_KEY) || '[]'); }
+    catch { return []; }
+}
+function storeCachedPeers(arr) {
+    try { localStorage.setItem(MESH_PEERS_KEY, JSON.stringify(arr || [])); } catch {}
+}
+function setBoundMaster(id) {
+    try {
+        if (id) localStorage.setItem(MESH_BOUND_KEY, id);
+        else localStorage.removeItem(MESH_BOUND_KEY);
+    } catch {}
+    updateBoundMasterBadge(id);
+}
+function getBoundMaster() {
+    try { return localStorage.getItem(MESH_BOUND_KEY) || ''; } catch { return ''; }
+}
+
+function updateBoundMasterBadge(masterId) {
+    const el = document.getElementById('boundMasterBadge');
+    if (!el) return;
+    if (!masterId) { el.style.display = 'none'; return; }
+    el.style.display = '';
+    const short = masterId.length > 12
+        ? `${masterId.slice(0, 8)}…${masterId.slice(-4)}`
+        : masterId;
+    el.textContent = short;
+    el.title = `Bound to master ${masterId}`;
+}
+
+function isDuplicateBroadcast(msg) {
+    if (!msg || !msg.origin_master_id || msg.origin_seq == null) return false;
+    const key = `${msg.origin_master_id}:${msg.origin_seq}`;
+    if (seenBroadcasts.has(key)) return true;
+    seenBroadcasts.set(key, Date.now());
+    if (seenBroadcasts.size > SEEN_MAX) {
+        // Drop oldest entries (Map iteration is insertion-ordered).
+        const drop = seenBroadcasts.size - SEEN_MAX;
+        let i = 0;
+        for (const k of seenBroadcasts.keys()) {
+            if (i++ >= drop) break;
+            seenBroadcasts.delete(k);
+        }
+    }
+    return false;
+}
+
+/**
+ * Pick the next master to try when the currently-pinned one keeps refusing.
+ * Walks the cached peer list, skipping the host we just failed on, and pins
+ * the survivor to `sentient_masterHost`. Returns true if we changed master,
+ * false if no better option was available.
+ */
+function rotateToNextPeer() {
+    const peers = loadCachedPeers();
+    if (!peers.length) return false;
+    const currentHost = getMasterHost();
+    // Find a peer whose URL has a host portion that's NOT the one we just failed.
+    for (const p of peers) {
+        if (p.isSelf) continue;             // self entry has no remote URL
+        if (!p.url) continue;
+        const u = p.url.replace(/^wss?:\/\//, '').replace(/\/.*$/, '');
+        if (!u || u === currentHost) continue;
+        console.log('[mesh] failover: rotating from', currentHost, '→', u);
+        try { localStorage.setItem('sentient_masterHost', u); } catch {}
+        return true;
+    }
+    return false;
+}
+
 function connectWS() {
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const tok = (typeof getSentientToken === 'function') ? getSentientToken() : '';
@@ -295,11 +375,12 @@ function connectWS() {
     ws.onopen = () => {
         console.log('[WS] Connected');
         setConnectionStatus(true);
+        consecutiveFailures = 0;
 
         ws.send(JSON.stringify({ type: 'init', sessionId: tabSessionId }));
         // Announce this device so other clients can target it for screen capture / control.
         try { registerDevice(); } catch (e) { console.warn('[devices] register failed', e); }
-        
+
         // Keep-alive for Tailscale Funnel / Proxies
         if (ws.pingInterval) clearInterval(ws.pingInterval);
         ws.pingInterval = setInterval(() => {
@@ -312,10 +393,17 @@ function connectWS() {
     ws.onclose = () => {
         console.log('[WS] Disconnected');
         setConnectionStatus(false);
+        consecutiveFailures++;
         if (ws.pingInterval) clearInterval(ws.pingInterval);
         if (reconnectTimer) clearTimeout(reconnectTimer);
-        // Auto-reconnect
-        reconnectTimer = setTimeout(connectWS, 3000);
+        // Phase 3 failover: after two consecutive failures, try the next peer.
+        if (consecutiveFailures >= 2) {
+            if (rotateToNextPeer()) {
+                consecutiveFailures = 0;
+            }
+        }
+        // Auto-reconnect — slightly faster after a failover so the UI feels alive.
+        reconnectTimer = setTimeout(connectWS, consecutiveFailures > 1 ? 1500 : 3000);
     };
 
     ws.onerror = (e) => {
@@ -324,6 +412,17 @@ function connectWS() {
 
     ws.onmessage = (event) => {
         const msg = JSON.parse(event.data);
+        // Special-case the Phase 3 peer-list payload before going through
+        // dedup (it's idempotent + cheap to apply twice).
+        if (msg && msg.type === 'mesh_peers') {
+            if (Array.isArray(msg.peers)) storeCachedPeers(msg.peers);
+            if (msg.self) setBoundMaster(msg.self);
+            return;
+        }
+        if (isDuplicateBroadcast(msg)) {
+            console.debug('[WS] dedup', msg.origin_master_id, msg.origin_seq, msg.type);
+            return;
+        }
         handleWSMessage(msg);
     };
 }
@@ -358,11 +457,20 @@ function deviceDisplayName() {
     return `${name} · ${tabSessionId.slice(-5)}`;
 }
 function registerDevice() {
+    // STRETCH §1: include room/owner from localStorage so the server's
+    // PresenceService can tag this device's records correctly on connect.
+    let room = '', owner = '';
+    try {
+        room = localStorage.getItem('sentient_presence_room') || '';
+        owner = localStorage.getItem('sentient_presence_owner') || '';
+    } catch {}
     sendWS({
         type: 'register_device',
         name: deviceDisplayName(),
         platform: navigator.platform || '',
-        capabilities: ['screen-capture-getDisplayMedia']
+        capabilities: ['screen-capture-getDisplayMedia'],
+        room,
+        owner
     });
 }
 let knownDevices = [];
@@ -713,6 +821,11 @@ function handleWSMessage(msg) {
     switch (msg.type) {
         case 'system':
             appendChat('system', 'System', msg.text);
+            break;
+        case 'briefing':
+            // STRETCH §7 — proactive briefings show up as a system-style chat
+            // entry with a distinct header.
+            appendChat('system', 'Briefing · ' + (msg.name || ''), msg.text || '');
             break;
         case 'chat_word':
             appendStreamWord(msg.word);
@@ -3241,6 +3354,949 @@ if (tailscaleEnableBtn) tailscaleEnableBtn.addEventListener('click', () => toggl
 if (tailscaleDisableBtn) tailscaleDisableBtn.addEventListener('click', () => toggleFunnel(false));
 // Initial probe (cheap GET; safe if backend isn't reachable)
 setTimeout(refreshTailscaleStatus, 1500);
+
+// ── Mesh (STRETCH §9) UI ────────────────────────────────
+const meshMasterIdBadge = document.getElementById('meshMasterIdBadge');
+const meshPhaseBadge = document.getElementById('meshPhaseBadge');
+const meshOpLogBadge = document.getElementById('meshOpLogBadge');
+const meshStateBadge = document.getElementById('meshStateBadge');
+const meshPeersBadge = document.getElementById('meshPeersBadge');
+const meshPeerList = document.getElementById('meshPeerList');
+const meshRefreshBtn = document.getElementById('meshRefreshBtn');
+const meshPairBtn = document.getElementById('meshPairBtn');
+const meshGenPhraseBtn = document.getElementById('meshGenPhraseBtn');
+const meshPhrasePanel = document.getElementById('meshPhrasePanel');
+const meshPhraseText = document.getElementById('meshPhraseText');
+const meshPhraseCountdown = document.getElementById('meshPhraseCountdown');
+const meshPairPanel = document.getElementById('meshPairPanel');
+const meshPairHost = document.getElementById('meshPairHost');
+const meshPairPhrase = document.getElementById('meshPairPhrase');
+const meshPairSubmitBtn = document.getElementById('meshPairSubmitBtn');
+const meshPairCancelBtn = document.getElementById('meshPairCancelBtn');
+const meshFeedback = document.getElementById('meshFeedback');
+
+function abbrevId(id) {
+    if (!id) return '—';
+    return id.length > 12 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
+}
+function abbrevPath(p) {
+    if (!p) return '—';
+    return p.length > 60 ? `…${p.slice(-58)}` : p;
+}
+
+async function refreshMeshInfo() {
+    if (!meshMasterIdBadge) return;
+    meshMasterIdBadge.textContent = '…';
+    if (meshPeersBadge) meshPeersBadge.textContent = '…';
+    try {
+        const r = await fetch(api('/api/mesh/info'));
+        if (!r.ok) {
+            meshMasterIdBadge.textContent = `HTTP ${r.status}`;
+            return;
+        }
+        const data = await r.json();
+        meshMasterIdBadge.textContent = data.masterId || '—';
+        meshMasterIdBadge.title = data.masterId || '';
+        if (meshPhaseBadge) {
+            meshPhaseBadge.textContent = `PHASE ${data.phase || '?'}`;
+            meshPhaseBadge.className = 'setting-status status-online';
+            meshPhaseBadge.title = data.phaseNote || '';
+        }
+        if (meshOpLogBadge) meshOpLogBadge.textContent = abbrevPath(data.opLogPath);
+        if (meshStateBadge && data.state) {
+            const lww = data.state.lww_paths != null ? data.state.lww_paths : '?';
+            const orset = data.state.orset_paths != null ? data.state.orset_paths : '?';
+            meshStateBadge.textContent = `${lww} LWW · ${orset} OR-Set`;
+        }
+        if (meshPeersBadge) {
+            const total = data.peerCount || 0;
+            const connected = data.connectedCount || 0;
+            meshPeersBadge.textContent = total > 0
+                ? `${total} (${connected} live)`
+                : String(total);
+        }
+        if (meshPeerList) {
+            if (!data.peers || data.peers.length === 0) {
+                meshPeerList.innerHTML = '<div class="setting-hint" style="margin-top:6px">No paired peers yet.</div>';
+            } else {
+                meshPeerList.innerHTML = data.peers.map(p => {
+                    const liveDot = p.connected
+                        ? '<span class="mesh-peer-meta" style="color:var(--accent-green)">● live</span>'
+                        : '<span class="mesh-peer-meta" style="color:var(--text-secondary)">○ offline</span>';
+                    return `
+                        <div class="mesh-peer-row">
+                            <span class="mesh-peer-id" title="${p.masterId}">${abbrevId(p.masterId)}</span>
+                            <span class="mesh-peer-url">${p.url || '(no url)'}</span>
+                            ${liveDot}
+                            <button class="timer-btn stop-btn" data-mesh-unpair="${p.masterId}"
+                                    style="margin-left:auto;padding:2px 8px;font-size:11px">UNPAIR</button>
+                        </div>
+                    `;
+                }).join('');
+                meshPeerList.querySelectorAll('button[data-mesh-unpair]').forEach(btn => {
+                    btn.addEventListener('click', () => meshUnpair(btn.dataset.meshUnpair));
+                });
+            }
+        }
+    } catch (e) {
+        meshMasterIdBadge.textContent = 'unreachable';
+    }
+}
+
+function showMeshFeedback(text, kind) {
+    if (!meshFeedback) return;
+    meshFeedback.textContent = text;
+    meshFeedback.className = kind === 'error'
+        ? 'setting-feedback error'
+        : kind === 'success'
+            ? 'setting-feedback success'
+            : 'setting-feedback';
+}
+
+let meshPhraseCountdownTimer = null;
+function startPhraseCountdown(expiresMs) {
+    if (meshPhraseCountdownTimer) clearInterval(meshPhraseCountdownTimer);
+    const update = () => {
+        const remaining = Math.max(0, Math.round((expiresMs - Date.now()) / 1000));
+        if (meshPhraseCountdown) meshPhraseCountdown.textContent = remaining;
+        if (remaining <= 0) {
+            clearInterval(meshPhraseCountdownTimer);
+            meshPhraseCountdownTimer = null;
+            if (meshPhrasePanel) meshPhrasePanel.style.display = 'none';
+            showMeshFeedback('Pairing phrase expired. Click GENERATE PAIRING PHRASE again.', 'error');
+        }
+    };
+    update();
+    meshPhraseCountdownTimer = setInterval(update, 1000);
+}
+
+async function meshGeneratePhrase() {
+    showMeshFeedback('Generating…', '');
+    try {
+        const r = await fetch(api('/api/mesh/pair/start'), { method: 'POST' });
+        if (!r.ok) {
+            showMeshFeedback(`Failed: HTTP ${r.status}`, 'error');
+            return;
+        }
+        const data = await r.json();
+        if (meshPhraseText) meshPhraseText.textContent = data.phrase;
+        if (meshPhrasePanel) meshPhrasePanel.style.display = 'block';
+        startPhraseCountdown(data.expiresMs);
+        showMeshFeedback('Phrase generated — share it with the other master within 60 s.', 'success');
+    } catch (e) {
+        showMeshFeedback('Network error: ' + (e.message || e), 'error');
+    }
+}
+
+function showPairForm() {
+    if (meshPairPanel) meshPairPanel.style.display = 'block';
+    if (meshPairHost) meshPairHost.focus();
+    showMeshFeedback('', '');
+}
+
+function hidePairForm() {
+    if (meshPairPanel) meshPairPanel.style.display = 'none';
+    if (meshPairHost) meshPairHost.value = '';
+    if (meshPairPhrase) meshPairPhrase.value = '';
+}
+
+async function meshSubmitPair() {
+    if (!meshPairHost || !meshPairPhrase) return;
+    const host = meshPairHost.value.trim();
+    const phrase = meshPairPhrase.value.trim();
+    if (!host || !phrase) {
+        showMeshFeedback('Host and phrase required.', 'error');
+        return;
+    }
+    showMeshFeedback('Pairing… (handshake + sync round can take a few seconds)', '');
+    try {
+        const r = await fetch(api('/api/mesh/pair/redeem'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ host, phrase })
+        });
+        const data = await r.json();
+        if (data.success) {
+            showMeshFeedback(
+                `Paired with ${abbrevId(data.peerMasterId)}. ` +
+                `Received ${data.opsReceived} op(s), sent ${data.opsSent}.`,
+                'success');
+            hidePairForm();
+            refreshMeshInfo();
+        } else {
+            const code = data.errorCode || 'unknown';
+            const msg = data.errorMessage || '';
+            showMeshFeedback(`Pair failed (${code}): ${msg}`, 'error');
+        }
+    } catch (e) {
+        showMeshFeedback('Network error: ' + (e.message || e), 'error');
+    }
+}
+
+async function meshUnpair(peerId) {
+    if (!peerId) return;
+    if (!confirm(`Unpair ${abbrevId(peerId)}? Future state edits will not flow to that peer until you re-pair.`)) return;
+    try {
+        const r = await fetch(api('/api/mesh/peers/' + encodeURIComponent(peerId)), { method: 'DELETE' });
+        if (r.ok) {
+            showMeshFeedback(`Unpaired ${abbrevId(peerId)}.`, 'success');
+            refreshMeshInfo();
+        } else {
+            showMeshFeedback(`Unpair failed: HTTP ${r.status}`, 'error');
+        }
+    } catch (e) {
+        showMeshFeedback('Network error: ' + (e.message || e), 'error');
+    }
+}
+
+if (meshRefreshBtn) meshRefreshBtn.addEventListener('click', refreshMeshInfo);
+if (meshGenPhraseBtn) meshGenPhraseBtn.addEventListener('click', meshGeneratePhrase);
+if (meshPairBtn) meshPairBtn.addEventListener('click', showPairForm);
+if (meshPairSubmitBtn) meshPairSubmitBtn.addEventListener('click', meshSubmitPair);
+if (meshPairCancelBtn) meshPairCancelBtn.addEventListener('click', hidePairForm);
+
+// ── Chat graph (STRETCH §14) UI ──────────────────────────
+const chatGraphCountBadge = document.getElementById('chatGraphCountBadge');
+const chatGraphList = document.getElementById('chatGraphList');
+const chatGraphRefreshBtn = document.getElementById('chatGraphRefreshBtn');
+const chatGraphAudit = document.getElementById('chatGraphAudit');
+const chatGraphFeedback = document.getElementById('chatGraphFeedback');
+
+function abbrevText(s, max) {
+    if (!s) return '';
+    const flat = s.replace(/\s+/g, ' ');
+    return flat.length > max ? flat.slice(0, max - 1) + '…' : flat;
+}
+
+function chatGraphShowFeedback(text, kind) {
+    if (!chatGraphFeedback) return;
+    chatGraphFeedback.textContent = text || '';
+    chatGraphFeedback.className = kind === 'error' ? 'setting-feedback error'
+            : kind === 'success' ? 'setting-feedback success' : 'setting-feedback';
+}
+
+async function refreshChatGraph() {
+    if (!chatGraphList) return;
+    if (chatGraphCountBadge) chatGraphCountBadge.textContent = '…';
+    try {
+        const r = await fetch(api('/api/chat/graph'));
+        if (!r.ok) {
+            if (chatGraphCountBadge) chatGraphCountBadge.textContent = `HTTP ${r.status}`;
+            return;
+        }
+        const data = await r.json();
+        const nodes = data.nodes || [];
+        if (chatGraphCountBadge) chatGraphCountBadge.textContent = String(nodes.length);
+        if (nodes.length === 0) {
+            chatGraphList.innerHTML = '<div class="setting-hint" style="margin-top:6px">No chat turns recorded yet.</div>';
+            return;
+        }
+        // Show most-recent first.
+        const sorted = nodes.slice().sort((a, b) => (b.ts || 0) - (a.ts || 0));
+        chatGraphList.innerHTML = sorted.slice(0, 40).map(n => {
+            const time = new Date(n.ts || 0).toLocaleString();
+            const tools = (n.tools_used || []).length;
+            const toolsTxt = tools > 0 ? ` · ${tools} tool${tools === 1 ? '' : 's'}` : '';
+            const model = n.model ? ` · ${n.model}` : '';
+            const roleClass = n.role === 'assistant' ? 'chat-graph-row-assistant' : 'chat-graph-row-user';
+            return `
+                <div class="chat-graph-row ${roleClass}">
+                    <span class="chat-graph-role">${(n.role || '?').toUpperCase()}</span>
+                    <span class="chat-graph-content" title="${(n.content || '').replace(/"/g, '&quot;')}">${abbrevText(n.content, 70)}</span>
+                    <span class="chat-graph-meta">${time}${model}${toolsTxt}</span>
+                    <div class="chat-graph-actions">
+                        <button class="timer-btn play-btn" data-graph-audit="${n.id}" style="padding:2px 8px;font-size:11px">AUDIT</button>
+                        <button class="timer-btn play-btn" data-graph-branch="${n.id}" style="padding:2px 8px;font-size:11px">BRANCH</button>
+                    </div>
+                </div>
+            `;
+        }).join('');
+        chatGraphList.querySelectorAll('button[data-graph-audit]').forEach(btn => {
+            btn.addEventListener('click', () => showChatGraphAudit(btn.dataset.graphAudit));
+        });
+        chatGraphList.querySelectorAll('button[data-graph-branch]').forEach(btn => {
+            btn.addEventListener('click', () => chatGraphBranch(btn.dataset.graphBranch));
+        });
+    } catch (e) {
+        if (chatGraphCountBadge) chatGraphCountBadge.textContent = 'unreachable';
+    }
+}
+
+async function showChatGraphAudit(id) {
+    if (!chatGraphAudit) return;
+    try {
+        const r = await fetch(api('/api/chat/graph/audit/' + encodeURIComponent(id)));
+        if (!r.ok) {
+            chatGraphAudit.style.display = 'block';
+            chatGraphAudit.innerHTML = `<div class="setting-feedback error">Audit lookup failed: HTTP ${r.status}</div>`;
+            return;
+        }
+        const data = await r.json();
+        const n = data.node;
+        const path = data.path || [];
+        chatGraphAudit.style.display = 'block';
+        chatGraphAudit.innerHTML = `
+            <div class="panel-sub-header" style="margin-top:10px">AUDIT · ${n.id}</div>
+            <div class="setting-status-row"><span class="setting-label">Role</span><span class="setting-status">${n.role}</span></div>
+            <div class="setting-status-row"><span class="setting-label">Model / engine</span><span class="setting-status">${n.model || '—'}</span></div>
+            <div class="setting-status-row"><span class="setting-label">Tools</span><span class="setting-status">${(n.tools_used || []).join(', ') || '—'}</span></div>
+            <div class="setting-status-row"><span class="setting-label">Timestamp</span><span class="setting-status">${new Date(n.ts).toISOString()}</span></div>
+            <div class="setting-status-row"><span class="setting-label">Parents</span><span class="setting-status">${(n.parents || []).join(', ') || '(root)'}</span></div>
+            <div class="setting-hint" style="margin-top:8px">Content</div>
+            <pre style="white-space:pre-wrap;background:var(--bg-item);padding:8px;border:1px solid var(--border-dark);border-radius:6px;font-family:ui-monospace,Menlo,monospace;font-size:12px">${(n.content || '').replace(/</g,'&lt;')}</pre>
+            <div class="setting-hint" style="margin-top:8px">Path (${path.length} nodes) — root → leaf</div>
+            <ol style="font-family:ui-monospace,Menlo,monospace;font-size:11px;padding-left:20px;margin-top:4px">
+                ${path.map(p => `<li>[${(p.role || '?').toUpperCase()}] ${abbrevText(p.content, 80)}</li>`).join('')}
+            </ol>
+        `;
+    } catch (e) {
+        chatGraphShowFeedback('Audit failed: ' + (e.message || e), 'error');
+    }
+}
+
+async function chatGraphBranch(id) {
+    try {
+        const r = await fetch(api('/api/chat/graph/branch/' + encodeURIComponent(id)), { method: 'POST' });
+        if (r.ok) {
+            const data = await r.json();
+            chatGraphShowFeedback(`Branched. Next chat turn will fork from this node. (head=${(data.head || '').slice(0, 12)}…)`, 'success');
+        } else {
+            chatGraphShowFeedback(`Branch failed: HTTP ${r.status}`, 'error');
+        }
+    } catch (e) {
+        chatGraphShowFeedback('Branch failed: ' + (e.message || e), 'error');
+    }
+}
+
+if (chatGraphRefreshBtn) chatGraphRefreshBtn.addEventListener('click', refreshChatGraph);
+setTimeout(refreshChatGraph, 1700);
+
+// ── Briefings (STRETCH §7) UI ────────────────────────────
+const briefList = document.getElementById('briefList');
+const briefAddBtn = document.getElementById('briefAddBtn');
+const briefRefreshBtn = document.getElementById('briefRefreshBtn');
+const briefEdit = document.getElementById('briefEdit');
+const briefName = document.getElementById('briefName');
+const briefTime = document.getElementById('briefTime');
+const briefTemplate = document.getElementById('briefTemplate');
+const briefDays = document.getElementById('briefDays');
+const briefSaveBtn = document.getElementById('briefSaveBtn');
+const briefCancelBtn = document.getElementById('briefCancelBtn');
+const briefQuietStart = document.getElementById('briefQuietStart');
+const briefQuietEnd = document.getElementById('briefQuietEnd');
+const briefQuietSaveBtn = document.getElementById('briefQuietSaveBtn');
+const briefFeedback = document.getElementById('briefFeedback');
+
+const DAY_NAMES = ['MONDAY','TUESDAY','WEDNESDAY','THURSDAY','FRIDAY','SATURDAY','SUNDAY'];
+const DAY_LABELS = ['M','T','W','T','F','S','S'];
+
+let briefEditingId = null;
+
+function briefShowFeedback(text, kind) {
+    if (!briefFeedback) return;
+    briefFeedback.textContent = text || '';
+    briefFeedback.className = kind === 'error' ? 'setting-feedback error'
+            : kind === 'success' ? 'setting-feedback success' : 'setting-feedback';
+}
+
+function renderBriefDays(selected) {
+    if (!briefDays) return;
+    briefDays.innerHTML = '';
+    DAY_NAMES.forEach((d, i) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'timer-btn play-btn';
+        btn.style.padding = '2px 8px';
+        btn.style.fontSize = '11px';
+        btn.style.opacity = selected.includes(d) ? '1' : '0.4';
+        btn.textContent = DAY_LABELS[i];
+        btn.dataset.day = d;
+        btn.addEventListener('click', () => {
+            const idx = selected.indexOf(d);
+            if (idx >= 0) selected.splice(idx, 1); else selected.push(d);
+            btn.style.opacity = selected.includes(d) ? '1' : '0.4';
+        });
+        briefDays.appendChild(btn);
+    });
+    briefDays.dataset.selected = JSON.stringify(selected);
+}
+
+function getBriefSelectedDays() {
+    if (!briefDays) return [];
+    // Walk children to find which are selected.
+    const out = [];
+    briefDays.querySelectorAll('button[data-day]').forEach(b => {
+        if (b.style.opacity === '1') out.push(b.dataset.day);
+    });
+    return out;
+}
+
+async function refreshBriefings() {
+    if (!briefList) return;
+    try {
+        const r = await fetch(api('/api/briefings'));
+        if (!r.ok) { briefList.innerHTML = `<div class="setting-feedback error">HTTP ${r.status}</div>`; return; }
+        const data = await r.json();
+        if (briefQuietStart && briefQuietStart !== document.activeElement) briefQuietStart.value = data.quietStart || '23:00';
+        if (briefQuietEnd && briefQuietEnd !== document.activeElement) briefQuietEnd.value = data.quietEnd || '07:00';
+        const items = data.briefings || [];
+        if (items.length === 0) {
+            briefList.innerHTML = '<div class="setting-hint" style="margin-top:6px">No briefings yet.</div>';
+            return;
+        }
+        briefList.innerHTML = items.map(b => {
+            const days = (b.days || []).map(d => DAY_LABELS[DAY_NAMES.indexOf(d)] || '?').join('');
+            const enabled = b.enabled ? '✓' : '○';
+            return `
+                <div class="brief-row">
+                    <span class="brief-enabled" data-brief-toggle="${b.id}" title="Click to ${b.enabled ? 'mute' : 'enable'}" style="cursor:pointer">${enabled}</span>
+                    <span class="brief-time">${b.time}</span>
+                    <span class="brief-days">${days || '—'}</span>
+                    <span class="brief-name">${b.name}</span>
+                    <span class="brief-template" title="${(b.template || '').replace(/"/g,'&quot;')}">${abbrevText(b.template, 50)}</span>
+                    <div class="brief-actions">
+                        <button class="timer-btn play-btn" data-brief-preview="${b.id}" style="padding:2px 6px;font-size:11px">PREVIEW</button>
+                        <button class="timer-btn play-btn" data-brief-edit="${b.id}" style="padding:2px 6px;font-size:11px">EDIT</button>
+                        <button class="timer-btn stop-btn" data-brief-delete="${b.id}" style="padding:2px 6px;font-size:11px">DEL</button>
+                    </div>
+                </div>
+            `;
+        }).join('');
+        briefList.querySelectorAll('[data-brief-toggle]').forEach(el => {
+            el.addEventListener('click', async () => {
+                const id = el.dataset.briefToggle;
+                const current = items.find(x => x.id === id);
+                if (!current) return;
+                await fetch(api('/api/briefings/' + encodeURIComponent(id)), {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: !current.enabled })
+                });
+                refreshBriefings();
+            });
+        });
+        briefList.querySelectorAll('button[data-brief-preview]').forEach(b => {
+            b.addEventListener('click', async () => {
+                await fetch(api('/api/briefings/' + encodeURIComponent(b.dataset.briefPreview) + '/preview'), { method: 'POST' });
+                briefShowFeedback('Preview fired — check chat panel.', 'success');
+            });
+        });
+        briefList.querySelectorAll('button[data-brief-edit]').forEach(b => {
+            b.addEventListener('click', () => {
+                const item = items.find(x => x.id === b.dataset.briefEdit);
+                if (!item) return;
+                briefEditingId = item.id;
+                if (briefName) briefName.value = item.name || '';
+                if (briefTime) briefTime.value = item.time || '07:30';
+                if (briefTemplate) briefTemplate.value = item.template || '';
+                renderBriefDays((item.days || []).slice());
+                if (briefEdit) briefEdit.style.display = 'block';
+            });
+        });
+        briefList.querySelectorAll('button[data-brief-delete]').forEach(b => {
+            b.addEventListener('click', async () => {
+                if (!confirm('Delete this briefing?')) return;
+                await fetch(api('/api/briefings/' + encodeURIComponent(b.dataset.briefDelete)), { method: 'DELETE' });
+                refreshBriefings();
+            });
+        });
+    } catch (e) {
+        briefList.innerHTML = `<div class="setting-feedback error">Unreachable</div>`;
+    }
+}
+
+function startBriefEdit() {
+    briefEditingId = null;
+    if (briefName) briefName.value = '';
+    if (briefTime) briefTime.value = '07:30';
+    if (briefTemplate) briefTemplate.value = 'Good morning, {{username}}. It is {{day}} {{date}}. Tasks: {{tasks_today}}.';
+    renderBriefDays(['MONDAY','TUESDAY','WEDNESDAY','THURSDAY','FRIDAY']);
+    if (briefEdit) briefEdit.style.display = 'block';
+}
+
+async function saveBriefing() {
+    const body = {
+        name: briefName ? briefName.value.trim() : 'Briefing',
+        time: briefTime ? briefTime.value.trim() : '07:30',
+        template: briefTemplate ? briefTemplate.value : '',
+        days: getBriefSelectedDays()
+    };
+    try {
+        let r;
+        if (briefEditingId) {
+            r = await fetch(api('/api/briefings/' + encodeURIComponent(briefEditingId)), {
+                method: 'PUT', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            });
+        } else {
+            r = await fetch(api('/api/briefings'), {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+            });
+        }
+        if (r.ok) {
+            briefShowFeedback('Saved.', 'success');
+            if (briefEdit) briefEdit.style.display = 'none';
+            refreshBriefings();
+        } else {
+            briefShowFeedback(`Save failed: HTTP ${r.status}`, 'error');
+        }
+    } catch (e) {
+        briefShowFeedback('Save failed: ' + (e.message || e), 'error');
+    }
+}
+
+async function saveBriefQuietHours() {
+    if (!briefQuietStart || !briefQuietEnd) return;
+    try {
+        await fetch(api('/api/briefings/quiet'), {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ start: briefQuietStart.value, end: briefQuietEnd.value })
+        });
+        briefShowFeedback('Quiet hours saved.', 'success');
+    } catch (e) {
+        briefShowFeedback('Save failed: ' + (e.message || e), 'error');
+    }
+}
+
+if (briefRefreshBtn) briefRefreshBtn.addEventListener('click', refreshBriefings);
+if (briefAddBtn) briefAddBtn.addEventListener('click', startBriefEdit);
+if (briefSaveBtn) briefSaveBtn.addEventListener('click', saveBriefing);
+if (briefCancelBtn) briefCancelBtn.addEventListener('click', () => { if (briefEdit) briefEdit.style.display = 'none'; });
+if (briefQuietSaveBtn) briefQuietSaveBtn.addEventListener('click', saveBriefQuietHours);
+setTimeout(refreshBriefings, 1900);
+
+// ── Home Assistant (STRETCH §8) UI ───────────────────────
+const haUrl = document.getElementById('haUrl');
+const haToken = document.getElementById('haToken');
+const haSaveBtn = document.getElementById('haSaveBtn');
+const haTestBtn = document.getElementById('haTestBtn');
+const haDevicesBtn = document.getElementById('haDevicesBtn');
+const haClearBtn = document.getElementById('haClearBtn');
+const haFeedback = document.getElementById('haFeedback');
+const haDeviceList = document.getElementById('haDeviceList');
+
+function haShowFeedback(text, kind) {
+    if (!haFeedback) return;
+    haFeedback.textContent = text || '';
+    haFeedback.className = kind === 'error' ? 'setting-feedback error'
+            : kind === 'success' ? 'setting-feedback success' : 'setting-feedback';
+}
+
+async function refreshHaConfig() {
+    if (!haUrl) return;
+    try {
+        const r = await fetch(api('/api/homeassistant/config'));
+        if (!r.ok) return;
+        const cfg = await r.json();
+        if (haUrl && document.activeElement !== haUrl) haUrl.value = cfg.baseUrl || '';
+        if (haToken) haToken.placeholder = cfg.hasToken ? '(token stored — leave blank to keep)' : 'long-lived access token';
+    } catch (e) {}
+}
+
+async function saveHaConfig() {
+    if (!haUrl || !haToken) return;
+    const body = { baseUrl: haUrl.value.trim() };
+    if (haToken.value && haToken.value.length > 0) body.token = haToken.value;
+    try {
+        const r = await fetch(api('/api/homeassistant/config'), {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+        if (r.ok) {
+            haShowFeedback('Saved.', 'success');
+            if (haToken) haToken.value = '';
+            refreshHaConfig();
+        } else {
+            haShowFeedback(`Save failed: HTTP ${r.status}`, 'error');
+        }
+    } catch (e) {
+        haShowFeedback('Save failed: ' + (e.message || e), 'error');
+    }
+}
+
+async function testHa() {
+    haShowFeedback('Testing…', '');
+    try {
+        const r = await fetch(api('/api/homeassistant/ping'));
+        const d = await r.json();
+        if (d.ok) {
+            haShowFeedback('Connection OK · HA says: ' + (d.message || 'API up'), 'success');
+        } else {
+            haShowFeedback('Connection failed: ' + (d.error || `HTTP ${d.status}`), 'error');
+        }
+    } catch (e) {
+        haShowFeedback('Test failed: ' + (e.message || e), 'error');
+    }
+}
+
+async function refreshHaDevices() {
+    if (!haDeviceList) return;
+    haShowFeedback('Loading devices…', '');
+    try {
+        const r = await fetch(api('/api/homeassistant/devices'));
+        if (!r.ok) {
+            haDeviceList.innerHTML = '';
+            const err = await r.json().catch(() => ({}));
+            haShowFeedback('Devices error: ' + (err.error || `HTTP ${r.status}`), 'error');
+            return;
+        }
+        const data = await r.json();
+        const devices = data.devices || [];
+        haShowFeedback(`${devices.length} device(s) loaded.`, 'success');
+        haDeviceList.innerHTML = devices.slice(0, 200).map(d => `
+            <div class="ha-device-row">
+                <span class="ha-device-domain">${d.domain}</span>
+                <span class="ha-device-name">${d.name || d.entity_id}</span>
+                <span class="ha-device-entity">${d.entity_id}</span>
+                <span class="ha-device-state">${d.state}</span>
+                <div class="ha-device-actions">
+                    <button class="timer-btn play-btn" data-ha-call="${d.entity_id}|toggle" style="padding:2px 6px;font-size:10px">TOGGLE</button>
+                    <button class="timer-btn play-btn" data-ha-call="${d.entity_id}|turn_on" style="padding:2px 6px;font-size:10px">ON</button>
+                    <button class="timer-btn play-btn" data-ha-call="${d.entity_id}|turn_off" style="padding:2px 6px;font-size:10px">OFF</button>
+                </div>
+            </div>
+        `).join('');
+        haDeviceList.querySelectorAll('button[data-ha-call]').forEach(b => {
+            b.addEventListener('click', async () => {
+                const [eid, action] = b.dataset.haCall.split('|');
+                const isProtected = /^(lock|cover|alarm_control_panel)\./.test(eid);
+                const confirmed = isProtected
+                    ? confirm(`Send "${action}" to ${eid}?\nThis is a protected device (locks/doors/alarms).`)
+                    : true;
+                if (isProtected && !confirmed) return;
+                try {
+                    const r = await fetch(api('/api/homeassistant/call'), {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ entity_id: eid, action, confirmed })
+                    });
+                    const d = await r.json();
+                    if (d.success) haShowFeedback(`${eid} · ${action} OK`, 'success');
+                    else haShowFeedback(`${eid} · ${action} failed: ${d.error || d.message || 'HTTP ' + d.status}`, 'error');
+                } catch (e) {
+                    haShowFeedback('Call failed: ' + (e.message || e), 'error');
+                }
+            });
+        });
+    } catch (e) {
+        haShowFeedback('Devices error: ' + (e.message || e), 'error');
+    }
+}
+
+if (haSaveBtn) haSaveBtn.addEventListener('click', saveHaConfig);
+if (haTestBtn) haTestBtn.addEventListener('click', testHa);
+if (haDevicesBtn) haDevicesBtn.addEventListener('click', refreshHaDevices);
+if (haClearBtn) haClearBtn.addEventListener('click', async () => {
+    if (!confirm('Clear stored HA URL + token?')) return;
+    await fetch(api('/api/homeassistant/config'), { method: 'DELETE' });
+    if (haUrl) haUrl.value = '';
+    refreshHaConfig();
+    haShowFeedback('Cleared.', 'success');
+});
+setTimeout(refreshHaConfig, 2000);
+
+// ── Flashcards (STRETCH §12) UI ──────────────────────────
+const cardsTotalBadge = document.getElementById('cardsTotalBadge');
+const cardsDueBadge = document.getElementById('cardsDueBadge');
+const cardsRefreshBtn = document.getElementById('cardsRefreshBtn');
+const cardsReviewBtn = document.getElementById('cardsReviewBtn');
+const cardsAddDeck = document.getElementById('cardsAddDeck');
+const cardsAddFront = document.getElementById('cardsAddFront');
+const cardsAddBack = document.getElementById('cardsAddBack');
+const cardsAddBtn = document.getElementById('cardsAddBtn');
+const cardsList = document.getElementById('cardsList');
+const cardsFeedback = document.getElementById('cardsFeedback');
+const cardsReviewPanel = document.getElementById('cardsReviewPanel');
+const cardsReviewFace = document.getElementById('cardsReviewFace');
+const cardsReviewMeta = document.getElementById('cardsReviewMeta');
+const cardsReviewControls = document.getElementById('cardsReviewControls');
+const cardsReviewFlipBtn = document.getElementById('cardsReviewFlipBtn');
+
+let cardsReviewQueue = [];
+let cardsReviewCurrent = null;
+let cardsReviewShowingBack = false;
+
+function cardsShowFeedback(text, kind) {
+    if (!cardsFeedback) return;
+    cardsFeedback.textContent = text || '';
+    cardsFeedback.className = kind === 'error' ? 'setting-feedback error'
+            : kind === 'success' ? 'setting-feedback success' : 'setting-feedback';
+}
+
+async function refreshCards() {
+    if (!cardsList) return;
+    try {
+        const r = await fetch(api('/api/cards'));
+        if (!r.ok) { cardsList.innerHTML = ''; return; }
+        const data = await r.json();
+        if (cardsTotalBadge) cardsTotalBadge.textContent = String(data.totalCards || 0);
+        if (cardsDueBadge) cardsDueBadge.textContent = String(data.dueToday || 0);
+        const list = data.cards || [];
+        if (list.length === 0) {
+            cardsList.innerHTML = '<div class="setting-hint" style="margin-top:6px">No cards yet — add one above.</div>';
+            return;
+        }
+        cardsList.innerHTML = list.slice(0, 100).map(c => {
+            return `
+                <div class="card-row">
+                    <span class="card-deck">${c.deck || 'default'}</span>
+                    <span class="card-front" title="${(c.front || '').replace(/"/g,'&quot;')}">${abbrevText(c.front, 60)}</span>
+                    <span class="card-back" title="${(c.back || '').replace(/"/g,'&quot;')}">${abbrevText(c.back, 60)}</span>
+                    <span class="card-due">due ${c.dueDate || '—'}</span>
+                    <span class="card-meta">int=${c.interval} ease=${(c.ease || 0).toFixed(2)}</span>
+                    <button class="timer-btn stop-btn" data-card-del="${c.id}" style="padding:2px 6px;font-size:10px">DEL</button>
+                </div>
+            `;
+        }).join('');
+        cardsList.querySelectorAll('button[data-card-del]').forEach(b => {
+            b.addEventListener('click', async () => {
+                await fetch(api('/api/cards/' + encodeURIComponent(b.dataset.cardDel)), { method: 'DELETE' });
+                refreshCards();
+            });
+        });
+    } catch (e) {
+        cardsShowFeedback('Card list error: ' + (e.message || e), 'error');
+    }
+}
+
+async function addCard() {
+    if (!cardsAddFront || !cardsAddBack) return;
+    const body = {
+        deck: (cardsAddDeck && cardsAddDeck.value.trim()) || 'default',
+        front: cardsAddFront.value.trim(),
+        back: cardsAddBack.value.trim()
+    };
+    if (!body.front || !body.back) {
+        cardsShowFeedback('Front and back required.', 'error');
+        return;
+    }
+    try {
+        const r = await fetch(api('/api/cards'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+        if (r.ok) {
+            cardsShowFeedback('Card added.', 'success');
+            if (cardsAddFront) cardsAddFront.value = '';
+            if (cardsAddBack) cardsAddBack.value = '';
+            refreshCards();
+        } else {
+            cardsShowFeedback(`Add failed: HTTP ${r.status}`, 'error');
+        }
+    } catch (e) {
+        cardsShowFeedback('Add failed: ' + (e.message || e), 'error');
+    }
+}
+
+async function startReview() {
+    try {
+        const r = await fetch(api('/api/cards/due'));
+        if (!r.ok) { cardsShowFeedback(`Due list HTTP ${r.status}`, 'error'); return; }
+        const data = await r.json();
+        cardsReviewQueue = data.cards || [];
+        if (cardsReviewQueue.length === 0) {
+            cardsShowFeedback('Nothing due today — come back tomorrow.', 'success');
+            return;
+        }
+        if (cardsReviewPanel) cardsReviewPanel.style.display = 'block';
+        showNextCard();
+    } catch (e) {
+        cardsShowFeedback('Review start failed: ' + (e.message || e), 'error');
+    }
+}
+
+function showNextCard() {
+    if (cardsReviewQueue.length === 0) {
+        cardsReviewCurrent = null;
+        if (cardsReviewPanel) cardsReviewPanel.style.display = 'none';
+        cardsShowFeedback('Review complete — well done!', 'success');
+        refreshCards();
+        return;
+    }
+    cardsReviewCurrent = cardsReviewQueue.shift();
+    cardsReviewShowingBack = false;
+    if (cardsReviewMeta) cardsReviewMeta.textContent =
+        `${cardsReviewCurrent.deck} · ${cardsReviewQueue.length} more after this`;
+    if (cardsReviewFace) cardsReviewFace.textContent = cardsReviewCurrent.front;
+    renderReviewControls();
+}
+
+function renderReviewControls() {
+    if (!cardsReviewControls) return;
+    if (!cardsReviewShowingBack) {
+        cardsReviewControls.innerHTML = '<button class="timer-btn play-btn" id="cardsReviewFlipBtn">FLIP</button>';
+        const fb = document.getElementById('cardsReviewFlipBtn');
+        if (fb) fb.addEventListener('click', flipCard);
+    } else {
+        cardsReviewControls.innerHTML = `
+            <button class="timer-btn stop-btn" data-q="0">AGAIN (0)</button>
+            <button class="timer-btn play-btn" data-q="3">HARD (3)</button>
+            <button class="timer-btn play-btn" data-q="4">GOOD (4)</button>
+            <button class="timer-btn play-btn" data-q="5">EASY (5)</button>
+        `;
+        cardsReviewControls.querySelectorAll('button[data-q]').forEach(b => {
+            b.addEventListener('click', () => gradeCurrent(parseInt(b.dataset.q, 10)));
+        });
+    }
+}
+
+function flipCard() {
+    if (!cardsReviewCurrent) return;
+    cardsReviewShowingBack = true;
+    if (cardsReviewFace) cardsReviewFace.textContent = cardsReviewCurrent.back;
+    renderReviewControls();
+}
+
+async function gradeCurrent(quality) {
+    if (!cardsReviewCurrent) return;
+    try {
+        await fetch(api('/api/cards/' + encodeURIComponent(cardsReviewCurrent.id) + '/review'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ quality })
+        });
+    } catch (e) {
+        cardsShowFeedback('Grade failed: ' + (e.message || e), 'error');
+    }
+    showNextCard();
+}
+
+if (cardsRefreshBtn) cardsRefreshBtn.addEventListener('click', refreshCards);
+if (cardsAddBtn) cardsAddBtn.addEventListener('click', addCard);
+if (cardsReviewBtn) cardsReviewBtn.addEventListener('click', startReview);
+if (cardsReviewFlipBtn) cardsReviewFlipBtn.addEventListener('click', flipCard);
+setTimeout(refreshCards, 2200);
+
+// ── Ambient Presence (STRETCH §1) UI ─────────────────────
+const presenceRoom = document.getElementById('presenceRoom');
+const presenceOwner = document.getElementById('presenceOwner');
+const presenceSaveBtn = document.getElementById('presenceSaveBtn');
+const presenceList = document.getElementById('presenceList');
+const presenceFeedback = document.getElementById('presenceFeedback');
+
+function loadPresenceLocal() {
+    try {
+        if (presenceRoom) presenceRoom.value = localStorage.getItem('sentient_presence_room') || '';
+        if (presenceOwner) presenceOwner.value = localStorage.getItem('sentient_presence_owner') || '';
+    } catch {}
+}
+
+function savePresenceLocal() {
+    try {
+        if (presenceRoom) localStorage.setItem('sentient_presence_room', presenceRoom.value || '');
+        if (presenceOwner) localStorage.setItem('sentient_presence_owner', presenceOwner.value || '');
+    } catch {}
+}
+
+async function announcePresence() {
+    savePresenceLocal();
+    // Re-send register_device with the new room/owner so the server's PresenceService picks it up.
+    const room = (presenceRoom && presenceRoom.value.trim()) || '';
+    const owner = (presenceOwner && presenceOwner.value.trim()) || '';
+    if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+            const payload = {
+                type: 'register_device',
+                name: localStorage.getItem('sentient_deviceName') || navigator.platform || 'Browser',
+                platform: navigator.platform || '',
+                room,
+                owner
+            };
+            ws.send(JSON.stringify(payload));
+            if (presenceFeedback) {
+                presenceFeedback.textContent = `Announced: ${owner || '(no owner)'} in ${room || '(no room)'}.`;
+                presenceFeedback.className = 'setting-feedback success';
+            }
+            refreshPresence();
+        } catch (e) {}
+    }
+}
+
+async function refreshPresence() {
+    if (!presenceList) return;
+    try {
+        const r = await fetch(api('/api/presence'));
+        if (!r.ok) return;
+        const data = await r.json();
+        const records = data.records || [];
+        if (records.length === 0) {
+            presenceList.innerHTML = '<div class="setting-hint" style="margin-top:6px">No active presence records.</div>';
+            return;
+        }
+        presenceList.innerHTML = `
+            <div class="setting-hint" style="margin:8px 0;font-family:ui-monospace,Menlo,monospace;font-size:11px">
+                <strong>LLM injection:</strong> ${data.summary || '(none)'}
+            </div>
+        ` + records.map(rc => `
+            <div class="presence-row">
+                <span class="presence-person">${rc.person}</span>
+                <span class="presence-room">${rc.room || '(no room)'}</span>
+                <span class="presence-meta">${rc.source} · conf=${rc.confidence.toFixed(2)}</span>
+                <span class="presence-meta">${new Date(rc.lastSeenMs).toLocaleTimeString()}</span>
+            </div>
+        `).join('');
+    } catch (e) {}
+}
+
+if (presenceSaveBtn) presenceSaveBtn.addEventListener('click', announcePresence);
+loadPresenceLocal();
+setTimeout(refreshPresence, 2400);
+setInterval(refreshPresence, 15_000);
+
+// Phase 4 — mDNS discovery list
+const meshDiscoveredBadge = document.getElementById('meshDiscoveredBadge');
+const meshDiscoveredList = document.getElementById('meshDiscoveredList');
+const meshRefreshDiscoveredBtn = document.getElementById('meshRefreshDiscoveredBtn');
+
+async function refreshMeshDiscovered() {
+    if (!meshDiscoveredList) return;
+    if (meshDiscoveredBadge) meshDiscoveredBadge.textContent = '…';
+    try {
+        const r = await fetch(api('/api/mesh/discovered'));
+        if (!r.ok) {
+            if (meshDiscoveredBadge) meshDiscoveredBadge.textContent = `HTTP ${r.status}`;
+            return;
+        }
+        const data = await r.json();
+        const list = data.discovered || [];
+        if (meshDiscoveredBadge) {
+            if (!data.running) {
+                meshDiscoveredBadge.textContent = data.error ? `disabled (${data.error})` : 'disabled';
+            } else {
+                meshDiscoveredBadge.textContent = list.length === 0 ? 'none on LAN' : `${list.length} found`;
+            }
+        }
+        if (list.length === 0) {
+            meshDiscoveredList.innerHTML = '';
+            return;
+        }
+        meshDiscoveredList.innerHTML = list.map(d => `
+            <div class="mesh-peer-row">
+                <span class="mesh-peer-id" title="${d.masterId || d.name}">${abbrevId(d.masterId || d.name)}</span>
+                <span class="mesh-peer-url">${d.host}:${d.port}</span>
+                <span class="mesh-peer-meta">via mDNS</span>
+                <button class="timer-btn play-btn" data-mesh-discovered-pair="${d.host}:${d.port}"
+                        style="margin-left:auto;padding:2px 8px;font-size:11px">PAIR…</button>
+            </div>
+        `).join('');
+        meshDiscoveredList.querySelectorAll('button[data-mesh-discovered-pair]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                // Prefill the pair form with this peer's host:port so the user
+                // only has to type the phrase the other master generated.
+                showPairForm();
+                if (meshPairHost) meshPairHost.value = btn.dataset.meshDiscoveredPair;
+                if (meshPairPhrase) meshPairPhrase.focus();
+            });
+        });
+    } catch (e) {
+        if (meshDiscoveredBadge) meshDiscoveredBadge.textContent = 'unreachable';
+    }
+}
+
+if (meshRefreshDiscoveredBtn) meshRefreshDiscoveredBtn.addEventListener('click', refreshMeshDiscovered);
+setTimeout(refreshMeshDiscovered, 1800);
+setInterval(refreshMeshDiscovered, 10_000);
+
+setTimeout(refreshMeshInfo, 1500);
 
 // ── Vault UI (credentials + env vars) ───────────────────
 const vaultCredName = document.getElementById('vaultCredName');

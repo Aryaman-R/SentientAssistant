@@ -69,6 +69,7 @@
             <span class="status-dot"></span>
             <span class="status-text">CONNECTING</span>
         </div>
+        <div class="bound-master-badge" id="boundMasterBadge" style="display:none" title="Bound master id"></div>
     </nav>
 
     <!-- Content Area — panels are added/removed dynamically -->
@@ -646,6 +647,267 @@
                         <button class="timer-btn play-btn" id="composioSaveBtn">SAVE SKILLS</button>
                     </div>
                     <div id="composioSaveStatus" class="setting-feedback"></div>
+                </div>
+
+                <!-- ── Mesh (STRETCH §9 — multi-master CRDT sync) ── -->
+                <div class="settings-group" id="settingsMesh">
+                    <div class="panel-sub-header">MESH · MULTI-MASTER SYNC</div>
+                    <div class="setting-hint">
+                        STRETCH §9. This master can pair with other Sentient masters to share
+                        replicated state — tasks, commitments, habits, events, calendar — over a
+                        CRDT layer. The shared-state truth lives in a local op log; nothing in the
+                        credential vault, OAuth tokens, or chat history ever crosses the mesh.
+                        See <code>MESH_PLAN.md</code> for the full design.
+                        <br><br>
+                        <strong>Phase 2 (this build):</strong> live gossip between paired masters
+                        with automatic reconnect. <strong>Phase 3 (next):</strong> transparent
+                        browser failover when a master goes down.
+                    </div>
+                    <div class="setting-status-row">
+                        <span class="setting-label">This master's ID</span>
+                        <span class="setting-status" id="meshMasterIdBadge" style="font-family:monospace;font-size:11px">…</span>
+                        <button class="timer-btn play-btn" id="meshRefreshBtn" style="margin-left:auto">↻ REFRESH</button>
+                    </div>
+                    <div class="setting-status-row">
+                        <span class="setting-label">Phase</span>
+                        <span class="setting-status" id="meshPhaseBadge">PHASE 1</span>
+                    </div>
+                    <div class="setting-status-row">
+                        <span class="setting-label">Op log</span>
+                        <span class="setting-status" id="meshOpLogBadge" style="font-family:monospace;font-size:11px">—</span>
+                    </div>
+                    <div class="setting-status-row">
+                        <span class="setting-label">Replicated paths</span>
+                        <span class="setting-status" id="meshStateBadge">—</span>
+                    </div>
+                    <div class="setting-status-row">
+                        <span class="setting-label">Paired peers</span>
+                        <span class="setting-status" id="meshPeersBadge">0</span>
+                    </div>
+                    <div class="mesh-peer-list" id="meshPeerList"></div>
+
+                    <!-- Phase 4: mDNS discovered peers -->
+                    <div class="setting-status-row" style="margin-top:14px">
+                        <span class="setting-label">Discovered on LAN (mDNS)</span>
+                        <span class="setting-status" id="meshDiscoveredBadge">—</span>
+                        <button class="timer-btn play-btn" id="meshRefreshDiscoveredBtn" style="margin-left:auto">↻ RESCAN</button>
+                    </div>
+                    <div class="mesh-peer-list" id="meshDiscoveredList"></div>
+
+                    <div class="settings-actions">
+                        <button class="timer-btn play-btn" id="meshGenPhraseBtn">GENERATE PAIRING PHRASE</button>
+                        <button class="timer-btn play-btn" id="meshPairBtn">PAIR WITH ANOTHER MASTER</button>
+                    </div>
+
+                    <!-- Phrase display panel — shown after GENERATE PAIRING PHRASE -->
+                    <div class="mesh-phrase-panel" id="meshPhrasePanel" style="display:none">
+                        <div class="setting-hint" style="margin-bottom:6px">
+                            Read this 6-word phrase to the other master, which should click
+                            <strong>PAIR WITH ANOTHER MASTER</strong> and type it in. Phrase expires
+                            in <span id="meshPhraseCountdown">60</span> s.
+                        </div>
+                        <div class="mesh-phrase-text" id="meshPhraseText">—</div>
+                    </div>
+
+                    <!-- Pair-with-master panel — shown after PAIR WITH ANOTHER MASTER -->
+                    <div class="mesh-pair-panel" id="meshPairPanel" style="display:none">
+                        <div class="setting-hint" style="margin-bottom:6px">
+                            Enter the other master's <code>host:port</code> (the same address you'd
+                            use in a browser) and the 6-word pairing phrase it generated.
+                        </div>
+                        <div class="setting-status-row">
+                            <span class="setting-label">Host</span>
+                            <input type="text" id="meshPairHost" placeholder="192.168.1.42:7070"
+                                   style="flex:1;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 8px;font-family:monospace">
+                        </div>
+                        <div class="setting-status-row">
+                            <span class="setting-label">Phrase</span>
+                            <input type="text" id="meshPairPhrase" placeholder="apple banana ..."
+                                   style="flex:1;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 8px;font-family:monospace">
+                        </div>
+                        <div class="settings-actions">
+                            <button class="timer-btn play-btn" id="meshPairSubmitBtn">PAIR</button>
+                            <button class="timer-btn stop-btn" id="meshPairCancelBtn">CANCEL</button>
+                        </div>
+                    </div>
+
+                    <div class="setting-feedback" id="meshFeedback"></div>
+                </div>
+
+                <!-- ── Ambient presence (STRETCH §1, phase 1) ── -->
+                <div class="settings-group" id="settingsPresence">
+                    <div class="panel-sub-header">AMBIENT · PRESENCE</div>
+                    <div class="setting-hint">
+                        STRETCH §1 (Phase 1 — browser channel). Tag this browser with a
+                        <strong>room</strong> and <strong>owner</strong>; presence is then
+                        injected into the LLM system prompt so the assistant knows who's
+                        around. Voice command <code>[CMD:SET_ROOM:&lt;room&gt;]</code> updates the
+                        room live; <code>[CMD:WHO_IS_HERE]</code> reports the current snapshot.
+                        Camera-based detection ships in a follow-up phase.
+                    </div>
+                    <div class="setting-status-row">
+                        <span class="setting-label">This browser's room</span>
+                        <input type="text" id="presenceRoom" placeholder="office"
+                               style="flex:1;max-width:200px;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 8px;font-family:monospace">
+                        <span class="setting-label" style="margin-left:14px">Owner</span>
+                        <input type="text" id="presenceOwner" placeholder="Aryaman"
+                               style="flex:1;max-width:200px;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 8px;font-family:monospace">
+                        <button class="timer-btn play-btn" id="presenceSaveBtn" style="margin-left:auto">SAVE & ANNOUNCE</button>
+                    </div>
+                    <div class="presence-list" id="presenceList"></div>
+                    <div class="setting-feedback" id="presenceFeedback"></div>
+                </div>
+
+                <!-- ── Cognitive coach (STRETCH §12) ── -->
+                <div class="settings-group" id="settingsCards">
+                    <div class="panel-sub-header">LEARN · FLASHCARDS (SM-2)</div>
+                    <div class="setting-hint">
+                        STRETCH §12. Add Q/A flashcards; the SM-2 spaced-repetition algorithm
+                        schedules them. Click <strong>REVIEW</strong> to grade each due card
+                        (Again / Hard / Good / Easy). Cards never replicate over the mesh —
+                        review state is per-device on purpose.
+                    </div>
+                    <div class="setting-status-row">
+                        <span class="setting-label">Total cards</span>
+                        <span class="setting-status" id="cardsTotalBadge">…</span>
+                        <span class="setting-label" style="margin-left:14px">Due today</span>
+                        <span class="setting-status" id="cardsDueBadge">…</span>
+                        <button class="timer-btn play-btn" id="cardsReviewBtn" style="margin-left:auto">REVIEW DUE</button>
+                        <button class="timer-btn play-btn" id="cardsRefreshBtn">↻</button>
+                    </div>
+
+                    <!-- Add a card -->
+                    <div class="card-add">
+                        <div class="setting-status-row">
+                            <span class="setting-label">Deck</span>
+                            <input type="text" id="cardsAddDeck" placeholder="default"
+                                   style="width:140px;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 6px;font-family:monospace">
+                            <span class="setting-label" style="margin-left:14px">Front (question)</span>
+                            <input type="text" id="cardsAddFront" placeholder="What is…"
+                                   style="flex:1;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 6px">
+                        </div>
+                        <div class="setting-status-row" style="align-items:flex-start">
+                            <span class="setting-label">Back (answer)</span>
+                            <textarea id="cardsAddBack" rows="2"
+                                      style="flex:1;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:6px;font-family:monospace;resize:vertical"
+                                      placeholder="The answer."></textarea>
+                            <button class="timer-btn play-btn" id="cardsAddBtn" style="height:fit-content;margin-top:4px">ADD CARD</button>
+                        </div>
+                    </div>
+
+                    <!-- Review surface — shown after REVIEW DUE -->
+                    <div class="card-review" id="cardsReviewPanel" style="display:none">
+                        <div class="card-review-meta" id="cardsReviewMeta">…</div>
+                        <div class="card-review-face" id="cardsReviewFace">…</div>
+                        <div class="card-review-controls" id="cardsReviewControls">
+                            <button class="timer-btn play-btn" id="cardsReviewFlipBtn">FLIP</button>
+                        </div>
+                    </div>
+
+                    <div class="card-list" id="cardsList"></div>
+                    <div class="setting-feedback" id="cardsFeedback"></div>
+                </div>
+
+                <!-- ── Smart Home / Home Assistant (STRETCH §8) ── -->
+                <div class="settings-group" id="settingsHomeAssistant">
+                    <div class="panel-sub-header">SMART HOME · HOME ASSISTANT</div>
+                    <div class="setting-hint">
+                        STRETCH §8. Connect a self-hosted Home Assistant instance to control
+                        lights, switches, climate, etc. via voice and chat. Devices in the
+                        protected domains (<code>lock</code>, <code>cover</code>,
+                        <code>alarm_control_panel</code>) require explicit confirmation before
+                        any action runs. The LLM emits
+                        <code>[CMD:DEVICE:&lt;entity_id&gt;:&lt;action&gt;:&lt;arg&gt;]</code>
+                        tags; this master executes them.
+                    </div>
+                    <div class="setting-status-row">
+                        <span class="setting-label">URL</span>
+                        <input type="text" id="haUrl" placeholder="http://192.168.1.42:8123"
+                               style="flex:1;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 8px;font-family:monospace">
+                    </div>
+                    <div class="setting-status-row">
+                        <span class="setting-label">Long-lived token</span>
+                        <input type="password" id="haToken" placeholder="(unchanged if blank)"
+                               style="flex:1;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 8px;font-family:monospace">
+                    </div>
+                    <div class="settings-actions">
+                        <button class="timer-btn play-btn" id="haSaveBtn">SAVE</button>
+                        <button class="timer-btn play-btn" id="haTestBtn">TEST CONNECTION</button>
+                        <button class="timer-btn play-btn" id="haDevicesBtn">REFRESH DEVICES</button>
+                        <button class="timer-btn stop-btn" id="haClearBtn">CLEAR</button>
+                    </div>
+                    <div class="setting-feedback" id="haFeedback"></div>
+                    <div class="ha-device-list" id="haDeviceList"></div>
+                </div>
+
+                <!-- ── Briefings (STRETCH §7 — proactive nudges) ── -->
+                <div class="settings-group" id="settingsBriefings">
+                    <div class="panel-sub-header">BRIEFINGS · PROACTIVE NUDGES</div>
+                    <div class="setting-hint">
+                        STRETCH §7. Schedule markdown briefings that fire at a given local time.
+                        Slots: <code>{{username}}</code>, <code>{{day}}</code>, <code>{{date}}</code>,
+                        <code>{{time}}</code>, <code>{{commitments}}</code>, <code>{{habits}}</code>,
+                        <code>{{goals}}</code>, <code>{{tasks_today}}</code>.
+                    </div>
+                    <div class="setting-status-row">
+                        <span class="setting-label">Quiet hours</span>
+                        <input type="text" id="briefQuietStart" maxlength="5" placeholder="23:00"
+                               style="width:60px;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 6px;font-family:monospace">
+                        <span style="color:var(--text-secondary)">→</span>
+                        <input type="text" id="briefQuietEnd" maxlength="5" placeholder="07:00"
+                               style="width:60px;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 6px;font-family:monospace">
+                        <button class="timer-btn play-btn" id="briefQuietSaveBtn" style="margin-left:auto">SAVE QUIET HOURS</button>
+                    </div>
+                    <div class="brief-list" id="briefList"></div>
+
+                    <div class="settings-actions" style="margin-top:10px">
+                        <button class="timer-btn play-btn" id="briefAddBtn">+ ADD BRIEFING</button>
+                        <button class="timer-btn play-btn" id="briefRefreshBtn">↻ REFRESH</button>
+                    </div>
+                    <div class="brief-edit" id="briefEdit" style="display:none">
+                        <div class="setting-status-row">
+                            <span class="setting-label">Name</span>
+                            <input type="text" id="briefName" placeholder="Morning brief"
+                                   style="flex:1;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 8px">
+                        </div>
+                        <div class="setting-status-row">
+                            <span class="setting-label">Time (HH:MM)</span>
+                            <input type="text" id="briefTime" maxlength="5" placeholder="07:30"
+                                   style="width:80px;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:4px 6px;font-family:monospace">
+                            <span class="setting-label" style="margin-left:14px">Days</span>
+                            <span id="briefDays" style="display:flex;gap:4px"></span>
+                        </div>
+                        <div class="setting-status-row" style="align-items:flex-start">
+                            <span class="setting-label">Template</span>
+                            <textarea id="briefTemplate" rows="3"
+                                      style="flex:1;background:transparent;color:var(--text-primary);border:1px solid var(--border-color);padding:6px;font-family:monospace;resize:vertical"
+                                      placeholder="Good morning, {{username}}."></textarea>
+                        </div>
+                        <div class="settings-actions">
+                            <button class="timer-btn play-btn" id="briefSaveBtn">SAVE</button>
+                            <button class="timer-btn stop-btn" id="briefCancelBtn">CANCEL</button>
+                        </div>
+                    </div>
+                    <div class="setting-feedback" id="briefFeedback"></div>
+                </div>
+
+                <!-- ── Chat Graph (STRETCH §14 — conversation DAG) ── -->
+                <div class="settings-group" id="settingsChatGraph">
+                    <div class="panel-sub-header">CHAT GRAPH · BRANCH / AUDIT</div>
+                    <div class="setting-hint">
+                        STRETCH §14. Every chat turn is a content-addressed node in a DAG. Click
+                        a node to inspect its full audit trail (parent chain, engine, tools used);
+                        click <strong>BRANCH</strong> to make the next chat turn fork from that
+                        node instead of from the current leaf.
+                    </div>
+                    <div class="setting-status-row">
+                        <span class="setting-label">Stored nodes</span>
+                        <span class="setting-status" id="chatGraphCountBadge">…</span>
+                        <button class="timer-btn play-btn" id="chatGraphRefreshBtn" style="margin-left:auto">↻ REFRESH</button>
+                    </div>
+                    <div class="chat-graph-list" id="chatGraphList"></div>
+                    <div class="chat-graph-audit" id="chatGraphAudit" style="display:none"></div>
+                    <div class="setting-feedback" id="chatGraphFeedback"></div>
                 </div>
 
                 <!-- ── Tailscale Funnel (public URL on the master) ── -->

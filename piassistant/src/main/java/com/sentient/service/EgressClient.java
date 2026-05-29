@@ -145,6 +145,7 @@ public final class EgressClient {
         seed("gemini",        "Google Gemini",            "generativelanguage.googleapis.com", false);
         seed("composio",      "Composio MCP",             "connect.composio.dev",          false);
         seed("automation",    "User automations (webhooks)","*",                           false);
+        seed("home_assistant","Home Assistant",           "*",                             false);
         seed("misc",          "Other / unclassified",     "*",                             false);
     }
 

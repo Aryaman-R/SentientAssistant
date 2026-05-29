@@ -1,0 +1,133 @@
+package com.sentient.service;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * STRETCH §7: durable append-only event log. Every WS broadcast adds a line
+ * here so the {@link BriefingService} has a training corpus + so retrospective
+ * "what happened around 4 pm" queries are answerable.
+ *
+ * <p>Stored at {@code ~/.sentient_events.ndjson}. Per-master only — does
+ * NOT replicate over the mesh (an event stream containing chat turns and
+ * presence hints is sensitive; the mesh exclusion contract holds it back).
+ *
+ * <p>One line per event:
+ * <pre>{"ts":1716120000000,"type":"chat_word","data":{"word":"hello"}}</pre>
+ *
+ * <p>Rotation: when the file crosses 25 MB it gets renamed with a
+ * {@code .yyyyMMdd-HHmmss} suffix and a fresh one is started. Old rotated
+ * files are kept indefinitely — disk is cheap, history is valuable.
+ */
+public final class EventLog {
+
+    /** Skip persistence for messages of these types (they're either noise or
+     *  already enormous and rotate-heavy on their own). */
+    private static final java.util.Set<String> SKIP_TYPES = java.util.Set.of(
+            "tts_audio",        // base64 audio data, too big
+            "screen_frame",     // base64 screen captures, too big
+            "chat_word",        // streaming words; we capture chat_done instead
+            "vault_updated",    // already covered by separate audit log
+            "ping",
+            "mesh_peers");      // pushed on connect, not user-facing
+
+    private static final Path DEFAULT_FILE = Paths.get(
+            System.getProperty("user.home"), ".sentient_events.ndjson");
+    private static final long ROTATE_BYTES = 25L * 1024 * 1024;
+    private static final DateTimeFormatter STAMP =
+            DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
+
+    private final Path file;
+    private final Object lock = new Object();
+
+    public EventLog() { this(DEFAULT_FILE); }
+    public EventLog(Path file) { this.file = file; }
+
+    public Path file() { return file; }
+
+    /** Append one event with the given {@code type} and arbitrary JSON payload. */
+    public void log(String type, JsonObject data) {
+        if (type == null || type.isEmpty() || SKIP_TYPES.contains(type)) return;
+        JsonObject row = new JsonObject();
+        row.addProperty("ts", System.currentTimeMillis());
+        row.addProperty("type", type);
+        if (data != null) row.add("data", data);
+        synchronized (lock) {
+            try {
+                Path parent = file.getParent();
+                if (parent != null) Files.createDirectories(parent);
+                if (Files.exists(file) && Files.size(file) > ROTATE_BYTES) {
+                    Path rotated = file.resolveSibling(
+                            file.getFileName().toString() + "."
+                                    + LocalDateTime.now().format(STAMP));
+                    Files.move(file, rotated);
+                }
+                Files.writeString(file, row.toString() + "\n", StandardCharsets.UTF_8,
+                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            } catch (IOException ioe) {
+                System.err.println("[EventLog] write failed: " + ioe.getMessage());
+            }
+        }
+    }
+
+    /**
+     * Read events newer than {@code sinceMs} (epoch). Returns them in
+     * insertion order. Best-effort: lines that won't parse are skipped.
+     */
+    public List<JsonObject> readSince(long sinceMs) {
+        List<JsonObject> out = new ArrayList<>();
+        if (!Files.exists(file)) return out;
+        try {
+            for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                if (line.isBlank()) continue;
+                try {
+                    JsonObject o = JsonParser.parseString(line).getAsJsonObject();
+                    long ts = o.has("ts") ? o.get("ts").getAsLong() : 0L;
+                    if (ts >= sinceMs) out.add(o);
+                } catch (Exception ignored) {}
+            }
+        } catch (IOException e) {
+            System.err.println("[EventLog] read failed: " + e.getMessage());
+        }
+        return out;
+    }
+
+    /**
+     * Naive frequency table: count of each event type within the last
+     * {@code windowMs}. Used by anomaly hints and the briefing engine to
+     * detect "X didn't happen today even though it usually does."
+     */
+    public Map<String, Long> typeHistogram(long windowMs) {
+        long since = System.currentTimeMillis() - windowMs;
+        Map<String, Long> hist = new LinkedHashMap<>();
+        for (JsonObject e : readSince(since)) {
+            String t = e.has("type") ? e.get("type").getAsString() : "?";
+            hist.merge(t, 1L, Long::sum);
+        }
+        return hist;
+    }
+
+    /** Test seam — wipes the log file. */
+    public void wipe() {
+        synchronized (lock) {
+            try { Files.deleteIfExists(file); } catch (IOException ignored) {}
+        }
+    }
+}
