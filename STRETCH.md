@@ -237,7 +237,21 @@ deep research wants Sonnet-class.
 
 ---
 
-## 6. Episodic memory & knowledge graph ✅ *episodic half shipped*
+## 6. Episodic memory & knowledge graph ✅ *episodic + knowledge-graph layer shipped*
+
+**Shipped (KG half).** A `KnowledgeGraphService` on top of episodic memory:
+durable `(subject, predicate, object)` facts distilled from the raw memory
+stream by an LLM extraction pass, deduplicated (case/whitespace-insensitive,
+with a re-assert `hits` counter), persisted as NDJSON at `~/.sentient_kg.ndjson`.
+At chat time the top facts relevant to the turn are injected as a `## Known
+facts` block alongside the existing `## Relevant memories`, so the assistant
+grounds "my sister", "my goals", etc. A **Knowledge Graph** sub-panel in the
+MEMORY tab lists facts, adds them manually, distils them from recent memories
+("⚗ Build from memories"), and deletes/purges; `[CMD:FORGET:topic]` now drops
+matching triples too. Extraction is explicit (no per-turn cost) and verified
+offline by `KnowledgeGraphSelfTest`. **Still future:** nightly auto-extraction,
+a real vector store + embeddings (the BM25-style overlap is the placeholder),
+and the timeline view.
 
 **Motivation.** A 20-message rolling history is a goldfish brain. A
 genuine personal assistant should remember that your sister's wedding
