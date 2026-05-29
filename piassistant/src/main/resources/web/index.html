@@ -432,6 +432,31 @@
                     matching entries, or click ✕ next to any single row.
                 </div>
                 <div class="memory-list" id="memoryList"></div>
+
+                <!-- Knowledge graph (STRETCH §6, second half) -->
+                <div class="kg-section">
+                    <div class="memory-toolbar">
+                        <h3 class="kg-title">KNOWLEDGE GRAPH</h3>
+                        <span class="memory-count" id="kgCount">0 facts</span>
+                        <button class="timer-btn play-btn" id="kgBuildBtn" title="Distil structured facts from your recent memories using the chat LLM">⚗ BUILD FROM MEMORIES</button>
+                        <button class="timer-btn play-btn" id="kgAddBtn">+ ADD FACT</button>
+                        <button class="timer-btn cancel-btn" id="kgPurgeBtn">PURGE</button>
+                    </div>
+                    <div class="memory-add-row" id="kgAddRow" style="display:none">
+                        <input type="text" class="form-input kg-add-input" id="kgAddSubject" placeholder="subject (e.g. user)">
+                        <input type="text" class="form-input kg-add-input" id="kgAddPredicate" placeholder="predicate (e.g. is allergic to)">
+                        <input type="text" class="form-input kg-add-input" id="kgAddObject" placeholder="object (e.g. peanuts)">
+                        <button class="timer-btn play-btn" id="kgAddConfirmBtn">SAVE</button>
+                        <button class="timer-btn cancel-btn" id="kgAddCancelBtn">CANCEL</button>
+                    </div>
+                    <div class="memory-hint">
+                        Durable facts (subject → predicate → object) distilled from your memories.
+                        The most relevant are injected into every reply so the assistant grounds
+                        "my sister", "my goals", etc. "Build from memories" runs an LLM pass over
+                        recent entries; facts are deduplicated automatically.
+                    </div>
+                    <div class="kg-list" id="kgList"></div>
+                </div>
             </div>
         </section>
 

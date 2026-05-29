@@ -49,6 +49,7 @@ public class WebServer {
     private final OpenClawService openClaw;
     private final LocalLlmService localLlm;
     private final MemoryService memory;
+    private final com.sentient.service.KnowledgeGraphService kg;
     private final OpenClawConfigManager openClawConfig;
     private final SpotifyService spotify;
     private final AutomationService automation;
@@ -93,6 +94,9 @@ public class WebServer {
         this.openClaw = new OpenClawService();
         this.localLlm = new LocalLlmService();
         this.memory = new MemoryService();
+        // STRETCH §6 (KG half): structured facts distilled from memory, injected
+        // into the chat prompt alongside the episodic "## Relevant memories" block.
+        this.kg = new com.sentient.service.KnowledgeGraphService();
         this.openClawConfig = new OpenClawConfigManager();
         hydrateOpenClawFromConfig();
         this.spotify = new SpotifyService();
@@ -764,6 +768,15 @@ public class WebServer {
                     + "## Presence\n" + presenceLine;
         }
 
+        // STRETCH §6 (KG half): append structured "## Known facts" relevant to this
+        // turn. Empty when nothing overlaps, so it's a no-op cost-wise.
+        String kgBlock = kg.buildPromptBlock(text, 6);
+        if (!kgBlock.isEmpty()) {
+            memoryBlock = (memoryBlock == null ? "" : memoryBlock)
+                    + (memoryBlock != null && !memoryBlock.isEmpty() ? "\n\n" : "")
+                    + kgBlock;
+        }
+
         if ("local".equals(chosen)) {
             if (localLlm.isUp()) {
                 future = localLlm.processCommand(text, modelOverride, imageBase64, fileName, fileType, memoryBlock);
@@ -1057,11 +1070,15 @@ public class WebServer {
                 if ("FORGET".equals(cmd[0]) && cmd[1] != null) {
                     String topic = cmd[1].trim();
                     int n = memory.forgetByTopic(topic);
+                    // Forgetting a topic should also drop the structured facts about
+                    // it, otherwise the KG would keep re-injecting what the user
+                    // asked us to forget.
+                    int kgN = kg.removeByTopic(topic);
                     JsonObject cmdMsg = new JsonObject();
                     cmdMsg.addProperty("type", "command");
                     cmdMsg.addProperty("action", "FORGET");
                     cmdMsg.addProperty("param", topic);
-                    cmdMsg.addProperty("count", n);
+                    cmdMsg.addProperty("count", n + kgN);
                     broadcast(cmdMsg);
                     continue;
                 }
@@ -2299,6 +2316,110 @@ public class WebServer {
             JsonObject out = new JsonObject();
             out.addProperty("block", memory.buildPromptBlock(q == null ? "" : q, 5));
             ctx.result(out.toString());
+            ctx.contentType("application/json");
+        });
+
+        // ── Knowledge graph (STRETCH §6, second half) ───────────
+        // Structured (subject, predicate, object) facts distilled from memory and
+        // injected into the chat prompt as a "## Known facts" block.
+        app.get("/api/graph", ctx -> {
+            String q = ctx.queryParam("q");
+            int limit = 500;
+            try {
+                String l = ctx.queryParam("limit");
+                if (l != null && !l.isBlank()) limit = Math.min(2000, Math.max(1, Integer.parseInt(l)));
+            } catch (NumberFormatException ignored) {}
+            java.util.List<com.sentient.service.KnowledgeGraphService.Triple> triples =
+                    (q != null && !q.isBlank()) ? kg.query(q, limit) : kg.all();
+            com.google.gson.JsonArray arr = new com.google.gson.JsonArray();
+            int n = 0;
+            for (com.sentient.service.KnowledgeGraphService.Triple t : triples) {
+                if (n++ >= limit) break;
+                arr.add(kg.toJson(t));
+            }
+            JsonObject out = new JsonObject();
+            out.add("triples", arr);
+            out.addProperty("total", kg.size());
+            ctx.result(out.toString());
+            ctx.contentType("application/json");
+        });
+
+        // Manually add one fact. Body: {subject, predicate, object}.
+        app.post("/api/graph", ctx -> {
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            String s = getStr(body, "subject", "").trim();
+            String p = getStr(body, "predicate", "").trim();
+            String o = getStr(body, "object", "").trim();
+            if (s.isEmpty() || p.isEmpty() || o.isEmpty()) {
+                ctx.status(400).result("{\"error\":\"subject, predicate and object are all required\"}");
+                return;
+            }
+            com.sentient.service.KnowledgeGraphService.Triple t = kg.add(s, p, o, "manual");
+            JsonObject out = new JsonObject();
+            out.addProperty("success", t != null);
+            if (t != null) out.add("triple", kg.toJson(t));
+            ctx.status(t != null ? 201 : 400).result(out.toString());
+            ctx.contentType("application/json");
+        });
+
+        // Distil facts from text via the LLM. Body: {text?, maxMemories?}.
+        // With no text, extracts from the most recent memories — the "build graph
+        // from what I've told you" button. Runs on the same engine the chat uses.
+        app.post("/api/graph/extract", ctx -> {
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            String text = getStr(body, "text", "").trim();
+            String source = "manual";
+            if (text.isEmpty()) {
+                int maxMemories = Math.min(200, Math.max(1, getInt(body, "maxMemories", 40)));
+                StringBuilder sb = new StringBuilder();
+                int n = 0;
+                for (MemoryService.Entry e : memory.all()) {
+                    if (n++ >= maxMemories) break;
+                    if (e.content != null && !e.content.isBlank()) {
+                        sb.append(e.role == null ? "" : (e.role + ": ")).append(e.content).append("\n");
+                    }
+                }
+                text = sb.toString().trim();
+                source = "memory:auto";
+            }
+            if (text.isEmpty()) {
+                ctx.result("{\"added\":0,\"total\":" + kg.size() + ",\"note\":\"nothing to extract from\"}");
+                ctx.contentType("application/json");
+                return;
+            }
+            try {
+                // Deliberately synchronous: this is an explicit, user-initiated button
+                // press (one LLM round-trip), so it blocks this one Jetty worker for the
+                // call's duration rather than spinning up a background job. The UI shows
+                // a "distilling…" state meanwhile; other requests use other workers.
+                int added = kg.extractInto(text, source, this::agentComplete);
+                JsonObject out = new JsonObject();
+                out.addProperty("added", added);
+                out.addProperty("total", kg.size());
+                ctx.result(out.toString());
+                ctx.contentType("application/json");
+            } catch (Exception e) {
+                // No engine reachable, or the call failed — report it instead of
+                // a silent no-op so the UI can tell the user to configure an engine.
+                ctx.status(503).result("{\"error\":" + gson.toJson(
+                        e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()) + "}");
+                ctx.contentType("application/json");
+            }
+        });
+
+        // Delete a single fact by id.
+        app.delete("/api/graph/{id}", ctx -> {
+            boolean removed = kg.removeById(ctx.pathParam("id"));
+            ctx.result("{\"removed\":" + removed + "}");
+            ctx.contentType("application/json");
+        });
+
+        // Wipe the whole graph.
+        app.post("/api/graph/purge", ctx -> {
+            kg.purgeAll();
+            ctx.result("{\"success\":true}");
             ctx.contentType("application/json");
         });
 

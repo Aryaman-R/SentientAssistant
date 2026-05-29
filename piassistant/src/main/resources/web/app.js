@@ -70,7 +70,7 @@ function openPanel(name) {
     if (name === 'study') refreshStudyTasks();
     if (name === 'sleep') startSleepClock();
     if (name === 'spotify') initSpotifyPanel();
-    if (name === 'memory') { try { refreshMemory(); } catch (e) {} }
+    if (name === 'memory') { try { refreshMemory(); } catch (e) {} try { refreshGraph(); } catch (e) {} }
     if (name === 'agents') { try { refreshAgents(); } catch (e) {} }
 }
 
@@ -1161,7 +1161,7 @@ function executeCommand(action, param) {
             // Server has already dropped the matching entries; just refresh the list
             // if the panel is open and surface the count in the chat log.
             appendChat('system', 'System', `🧠 Forgot ${param ? param : 'matching'} memories.`);
-            if (activePanels.has('memory')) setTimeout(refreshMemory, 100);
+            if (activePanels.has('memory')) setTimeout(() => { refreshMemory(); try { refreshGraph(); } catch (e) {} }, 100);
             break;
         case 'SET_TIMER':
             if (param) {
@@ -5252,6 +5252,128 @@ if (memoryPurgeBtn) {
             await fetch(api('/api/memory/purge'), { method: 'POST' });
         } catch (e) {}
         refreshMemory();
+    });
+}
+
+// ── Knowledge graph (STRETCH §6, second half) ──────────
+// Structured facts (subject → predicate → object) distilled from memories and
+// injected into every reply. Lives under the MEMORY tab.
+
+const kgCount = document.getElementById('kgCount');
+const kgList = document.getElementById('kgList');
+const kgBuildBtn = document.getElementById('kgBuildBtn');
+const kgAddBtn = document.getElementById('kgAddBtn');
+const kgPurgeBtn = document.getElementById('kgPurgeBtn');
+const kgAddRow = document.getElementById('kgAddRow');
+const kgAddSubject = document.getElementById('kgAddSubject');
+const kgAddPredicate = document.getElementById('kgAddPredicate');
+const kgAddObject = document.getElementById('kgAddObject');
+const kgAddConfirmBtn = document.getElementById('kgAddConfirmBtn');
+const kgAddCancelBtn = document.getElementById('kgAddCancelBtn');
+
+async function refreshGraph() {
+    if (!kgList) return;
+    try {
+        const r = await fetch(api('/api/graph?limit=500'));
+        if (!r.ok) { kgList.innerHTML = '<div class="memory-empty">Could not load the graph (HTTP ' + r.status + ').</div>'; return; }
+        const data = await r.json();
+        const triples = data.triples || [];
+        if (kgCount) kgCount.textContent = (data.total || 0) + ' facts';
+        if (triples.length === 0) {
+            kgList.innerHTML = '<div class="memory-empty">No facts yet. Click “Build from memories”, or add one above.</div>';
+            return;
+        }
+        kgList.innerHTML = triples.map(t => `
+            <div class="kg-row" data-id="${escapeHtml(t.id)}">
+                <span class="kg-subj">${escapeHtml(t.subject || '')}</span>
+                <span class="kg-pred">${escapeHtml(t.predicate || '')}</span>
+                <span class="kg-obj">${escapeHtml(t.object || '')}</span>
+                ${t.hits > 1 ? `<span class="kg-hits" title="times asserted">×${t.hits}</span>` : ''}
+                <button class="kg-delete" data-id="${escapeHtml(t.id)}" title="delete fact">✕</button>
+            </div>`).join('');
+        kgList.querySelectorAll('.kg-delete').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                const id = btn.getAttribute('data-id');
+                if (!id) return;
+                try { await fetch(api('/api/graph/' + encodeURIComponent(id)), { method: 'DELETE' }); } catch (e) {}
+                refreshGraph();
+            });
+        });
+    } catch (e) {
+        kgList.innerHTML = '<div class="memory-empty">Backend unreachable.</div>';
+    }
+}
+
+if (kgBuildBtn) {
+    kgBuildBtn.addEventListener('click', async () => {
+        const prev = kgBuildBtn.textContent;
+        kgBuildBtn.disabled = true;
+        kgBuildBtn.textContent = '⚗ DISTILLING…';
+        try {
+            const r = await fetch(api('/api/graph/extract'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ maxMemories: 60 }),
+            });
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok) {
+                kgBuildBtn.textContent = '⚠ ' + (data.error ? 'no LLM engine' : 'failed');
+            } else {
+                kgBuildBtn.textContent = '✓ +' + (data.added || 0) + ' facts';
+                refreshGraph();
+            }
+        } catch (e) {
+            kgBuildBtn.textContent = '⚠ failed';
+        } finally {
+            setTimeout(() => { kgBuildBtn.textContent = prev; kgBuildBtn.disabled = false; }, 1800);
+        }
+    });
+}
+
+if (kgAddBtn) {
+    kgAddBtn.addEventListener('click', () => {
+        if (!kgAddRow) return;
+        kgAddRow.style.display = '';
+        if (kgAddSubject) { kgAddSubject.value = ''; kgAddSubject.focus(); }
+        if (kgAddPredicate) kgAddPredicate.value = '';
+        if (kgAddObject) kgAddObject.value = '';
+    });
+}
+
+if (kgAddCancelBtn) {
+    kgAddCancelBtn.addEventListener('click', () => { if (kgAddRow) kgAddRow.style.display = 'none'; });
+}
+
+if (kgAddConfirmBtn) {
+    kgAddConfirmBtn.addEventListener('click', async () => {
+        const subject = kgAddSubject ? kgAddSubject.value.trim() : '';
+        const predicate = kgAddPredicate ? kgAddPredicate.value.trim() : '';
+        const object = kgAddObject ? kgAddObject.value.trim() : '';
+        if (!subject || !predicate || !object) return;
+        try {
+            await fetch(api('/api/graph'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ subject, predicate, object }),
+            });
+            if (kgAddRow) kgAddRow.style.display = 'none';
+            refreshGraph();
+        } catch (e) {}
+    });
+}
+
+[kgAddSubject, kgAddPredicate, kgAddObject].forEach(el => {
+    if (el) el.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && kgAddConfirmBtn) kgAddConfirmBtn.click();
+        if (e.key === 'Escape' && kgAddCancelBtn) kgAddCancelBtn.click();
+    });
+});
+
+if (kgPurgeBtn) {
+    kgPurgeBtn.addEventListener('click', async () => {
+        if (!confirm('Erase the whole knowledge graph? This cannot be undone.')) return;
+        try { await fetch(api('/api/graph/purge'), { method: 'POST' }); } catch (e) {}
+        refreshGraph();
     });
 }
 

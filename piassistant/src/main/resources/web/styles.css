@@ -2447,6 +2447,53 @@ body {
     font-size: 13px;
 }
 
+/* Knowledge graph (STRETCH §6, second half) */
+.kg-section {
+    margin-top: 22px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border-dark, #27272a);
+}
+.kg-title {
+    margin: 0;
+    font-size: 13px;
+    letter-spacing: 1.5px;
+    color: var(--accent-amber, #fbbf24);
+    flex: 1;
+}
+.kg-add-input { flex: 1; min-width: 120px; }
+.kg-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 10px;
+}
+.kg-row {
+    padding: 8px 12px;
+    background: var(--bg-soft, #161616);
+    border: 1px solid var(--border-dark, #27272a);
+    border-radius: 6px;
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr auto auto;
+    gap: 10px;
+    align-items: center;
+    font-size: 13px;
+}
+.kg-row .kg-subj { color: #4ade80; font-weight: 600; word-break: break-word; }
+.kg-row .kg-pred { color: var(--text-muted); font-style: italic; word-break: break-word; }
+.kg-row .kg-obj { color: var(--text-primary, #e5e7eb); word-break: break-word; }
+.kg-row .kg-hits { color: var(--accent-amber, #fbbf24); font-size: 11px; }
+.kg-row .kg-delete {
+    background: transparent;
+    color: var(--accent-red, #f87171);
+    border: 1px solid rgba(248, 113, 113, 0.3);
+    border-radius: 4px;
+    padding: 2px 8px;
+    cursor: pointer;
+    font: inherit;
+    font-size: 12px;
+}
+.kg-row .kg-delete:hover { background: rgba(248, 113, 113, 0.1); }
+
 /* ═══════════════════════════════════════════════════
    SETTINGS Panel & File Uploads
    ═══════════════════════════════════════════════════ */
