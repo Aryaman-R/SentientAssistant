@@ -221,6 +221,19 @@ public class OpenClawService {
         return callGateway(defaultModel, "Say hello.", null, null, systemPrompt);
     }
 
+    /**
+     * Stateless single-shot completion for the agent runtime (STRETCH §5) —
+     * history-free, caller-supplied system prompt. Throws on failure so the
+     * agent loop can abort with a clear reason.
+     */
+    public String complete(String systemPrompt, String userPrompt) throws Exception {
+        String out = callGateway(defaultModel, userPrompt, null, null, systemPrompt, java.util.List.of());
+        if (out == null || out.startsWith("Error:") || out.startsWith("Sorry,")) {
+            throw new RuntimeException(out == null ? "OpenClaw returned no content." : out);
+        }
+        return out;
+    }
+
     // ── Implementation ──────────────────────────────────
 
     private String inlineAttachmentsIfTextual(String prompt, String imageBase64, String fileName, String fileType) {
@@ -246,6 +259,11 @@ public class OpenClawService {
     }
 
     private String callGateway(String model, String prompt, String imageBase64, String fileType, String systemPrompt) {
+        return callGateway(model, prompt, imageBase64, fileType, systemPrompt, conversationHistory);
+    }
+
+    private String callGateway(String model, String prompt, String imageBase64, String fileType,
+                               String systemPrompt, List<JsonObject> history) {
         JsonObject payload = new JsonObject();
         payload.addProperty("model", model);
         payload.addProperty("temperature", 0.5);
@@ -258,7 +276,7 @@ public class OpenClawService {
         sys.addProperty("content", systemPrompt);
         messages.add(sys);
 
-        for (JsonObject m : conversationHistory) messages.add(m);
+        for (JsonObject m : history) messages.add(m);
 
         JsonObject user = new JsonObject();
         user.addProperty("role", "user");
@@ -378,6 +396,9 @@ public class OpenClawService {
                 "- [CMD:LAUNCH_APP:DeviceName|com.example.bundle] — launch a macOS app by bundle id (helper only).\n" +
                 "- [CMD:KEY_COMBO:DeviceName|cmd+space] — send a key combination on the named device (helper only).\n" +
                 "- [CMD:CLICK_AT:DeviceName|x,y] — click at screen coordinates on the named device (helper only).\n" +
+                "- [CMD:SWITCH_AGENTS] — switch to the Agents screen\n" +
+                "- [CMD:SPAWN_AGENT:goal description] — launch a background agent that plans and works toward the goal on its own (research, drafting, comparisons, multi-step writing). " +
+                "Use ONLY when the user asks for substantial work that takes a while. Reply with a short confirmation; the work continues in the background.\n" +
                 "- [CMD:CONTINUE_CONVERSATION] — include when the user likely wants to keep talking\n" +
                 "\nCurrent tasks: " + taskSummary + ".\n" +
                 "Current commitments: " + String.join(", ", p.commitments) + ".\n" +

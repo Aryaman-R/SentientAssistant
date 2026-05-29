@@ -194,6 +194,19 @@ public class LocalLlmService {
         return callServer(model, "Say hello.", null, null, sys);
     }
 
+    /**
+     * Stateless single-shot completion for the agent runtime (STRETCH §5) —
+     * history-free, caller-supplied system prompt. Throws on failure so the
+     * agent loop can abort with a clear reason.
+     */
+    public String complete(String systemPrompt, String userPrompt) throws Exception {
+        String out = callServer(model, userPrompt, null, null, systemPrompt, java.util.List.of());
+        if (out == null || out.startsWith("Error:") || out.startsWith("Sorry,")) {
+            throw new RuntimeException(out == null ? "Local LLM returned no content." : out);
+        }
+        return out;
+    }
+
     // ── Implementation ──────────────────────────────────
 
     private String inlineAttachmentsIfTextual(String prompt, String imageBase64, String fileName, String fileType) {
@@ -219,6 +232,11 @@ public class LocalLlmService {
     }
 
     private String callServer(String useModel, String prompt, String imageBase64, String fileType, String systemPrompt) {
+        return callServer(useModel, prompt, imageBase64, fileType, systemPrompt, conversationHistory);
+    }
+
+    private String callServer(String useModel, String prompt, String imageBase64, String fileType,
+                              String systemPrompt, List<JsonObject> history) {
         JsonObject payload = new JsonObject();
         payload.addProperty("model", useModel);
         payload.addProperty("temperature", 0.5);
@@ -231,7 +249,7 @@ public class LocalLlmService {
         sys.addProperty("content", systemPrompt);
         messages.add(sys);
 
-        for (JsonObject m : conversationHistory) messages.add(m);
+        for (JsonObject m : history) messages.add(m);
 
         JsonObject user = new JsonObject();
         user.addProperty("role", "user");
@@ -342,6 +360,10 @@ public class LocalLlmService {
         if (CredentialVault.current() != null && !CredentialVault.current().credentialNames().isEmpty()) {
             sb.append("Saved credentials: ").append(String.join(", ", CredentialVault.current().credentialNames())).append(".\n");
         }
+        sb.append("- [CMD:SWITCH_AGENTS] — switch to the Agents screen\n");
+        sb.append("- [CMD:SPAWN_AGENT:goal description] — launch a background agent that plans and works toward the goal on its own ");
+        sb.append("(research, drafting, comparisons, multi-step writing). Use ONLY for substantial work that takes a while. ");
+        sb.append("Reply with a short confirmation; the work continues in the background.\n");
         sb.append("- [CMD:CONTINUE_CONVERSATION] — include when the user likely wants to keep talking\n");
         sb.append("\nCurrent tasks: ").append(taskSummary).append(".\n");
         sb.append("Current commitments: ").append(String.join(", ", p.commitments)).append(".\n");

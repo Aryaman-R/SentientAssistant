@@ -58,6 +58,10 @@
             <span class="nav-icon">◈</span>
             <span class="nav-label">MEMORY</span>
         </button>
+        <button class="nav-btn" id="nav-agents" data-panel="agents">
+            <span class="nav-icon">⚡</span>
+            <span class="nav-label">AGENTS</span>
+        </button>
         <button class="nav-btn" id="nav-settings" data-panel="settings">
             <span class="nav-icon">⚙</span>
             <span class="nav-label">SETTINGS</span>
@@ -428,6 +432,39 @@
                     matching entries, or click ✕ next to any single row.
                 </div>
                 <div class="memory-list" id="memoryList"></div>
+            </div>
+        </section>
+
+        <!-- AGENTS Panel (STRETCH §5) -->
+        <section class="panel" id="panel-agents" style="display:none">
+            <div class="panel-header">
+                <div class="panel-accent agents-accent"></div>
+                <h2 class="panel-title">AGENTS</h2>
+                <button class="panel-close" data-panel="agents">✕</button>
+            </div>
+            <div class="agents-content">
+                <div class="agent-create">
+                    <textarea id="agentGoal" class="agent-goal-input" rows="2"
+                        placeholder="Give an agent a goal… e.g. 'Research the best budget heat pump for a 1500 sq ft home and have a comparison ready'"></textarea>
+                    <div class="agent-create-row">
+                        <button class="timer-btn play-btn" id="agentStartBtn">▸ START AGENT</button>
+                        <button class="agent-adv-toggle" id="agentAdvToggle">budgets ▾</button>
+                        <span class="agent-engine-badge" id="agentEngineBadge"></span>
+                    </div>
+                    <div class="agent-advanced" id="agentAdvanced" style="display:none">
+                        <label>max tokens<input type="number" id="agentMaxTokens" value="100000" min="1000" step="1000"></label>
+                        <label>max steps<input type="number" id="agentMaxSteps" value="12" min="1" max="25"></label>
+                        <label>max minutes<input type="number" id="agentMaxMinutes" value="360" min="1"></label>
+                        <label title="After drafting, a critic reviews the deliverable and a reviser improves it. 0 = off.">self-review rounds<input type="number" id="agentMaxReview" value="1" min="0" max="3"></label>
+                    </div>
+                </div>
+                <div class="agent-hint">
+                    Agents run on master and keep working after you close this tab. v1 does
+                    research, drafting, analysis and writing — no tool side-effects, so it can't
+                    spend money or touch your devices. Click an agent to watch its plan, cost, and output.
+                </div>
+                <div class="agent-list" id="agentList"></div>
+                <div class="agent-detail" id="agentDetail" style="display:none"></div>
             </div>
         </section>
 

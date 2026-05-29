@@ -65,6 +65,7 @@ public class WebServer {
     private final com.sentient.service.HomeAssistantService homeAssistant;
     private final com.sentient.service.FlashcardService cards;
     private final com.sentient.service.PresenceService presence;
+    private final com.sentient.agent.AgentRuntime agents;
     private Listener listener;
 
     // Active WebSocket clients
@@ -118,6 +119,20 @@ public class WebServer {
         this.cards = new com.sentient.service.FlashcardService();
         // STRETCH §1: ambient room awareness (browser channel only for v1).
         this.presence = new com.sentient.service.PresenceService();
+        // STRETCH §5: long-running agent runtime. Reuses the chat engines for a
+        // history-free single-shot completion; pushes live progress over WS.
+        this.agents = new com.sentient.agent.AgentRuntime(
+                new com.sentient.agent.AgentStore(),
+                this::agentComplete,
+                this::resolveAgentEngine,
+                rec -> {
+                    JsonObject m = new JsonObject();
+                    m.addProperty("type", "agent_update");
+                    m.add("agent", rec.summaryJson());
+                    broadcast(m);
+                });
+        // Park any agent left mid-flight by a previous crash/kill so it can be resumed.
+        this.agents.recoverInterrupted();
 
         this.app = Javalin.create(config -> {
             config.staticFiles.add("/web", Location.CLASSPATH);
@@ -188,6 +203,7 @@ public class WebServer {
         }
         mesh.stopMaintenance();
         briefings.stop();
+        if (agents != null) agents.shutdown();
         app.stop();
     }
 
@@ -1050,6 +1066,23 @@ public class WebServer {
                     continue;
                 }
 
+                // Handle SPAWN_AGENT server-side — launch a long-running background
+                // agent (STRETCH §5). It keeps working on master after the user walks
+                // away; progress streams to the AGENTS panel over WS.
+                if ("SPAWN_AGENT".equals(cmd[0]) && cmd[1] != null) {
+                    String goal = cmd[1].trim();
+                    JsonObject cmdMsg = new JsonObject();
+                    cmdMsg.addProperty("type", "command");
+                    cmdMsg.addProperty("action", "SPAWN_AGENT");
+                    if (!goal.isEmpty()) {
+                        com.sentient.agent.AgentRecord r = agents.create(goal);
+                        cmdMsg.addProperty("param", goal);
+                        cmdMsg.addProperty("agentId", r.id);
+                    }
+                    broadcast(cmdMsg);
+                    continue;
+                }
+
                 // Handle REMOVE_COMMITMENT server-side
                 if ("REMOVE_COMMITMENT".equals(cmd[0]) && cmd[1] != null) {
                     String commitText = cmd[1].trim();
@@ -1351,6 +1384,35 @@ public class WebServer {
         // Nothing's actually up — let the explicit Groq path produce its own
         // "key missing" or "network down" message rather than guessing harder.
         return "groq";
+    }
+
+    /**
+     * Engine resolution for the agent runtime (STRETCH §5). Same preference
+     * order as {@link #pickAutoEngine}, but returns {@code "none"} when nothing
+     * is reachable so an agent fails fast with a clear reason instead of
+     * silently producing an error banner.
+     */
+    private String resolveAgentEngine() {
+        if (openClaw.isGatewayUp()) return "openclaw";
+        if (groq.hasApiKey()) return "groq";
+        if (localLlm.isUp()) return "local";
+        return "none";
+    }
+
+    /**
+     * History-free single-shot completion routed to the best reachable engine.
+     * This is the {@code AgentLlm} the runtime calls; it throws when no engine is
+     * available or the call fails, which the runtime turns into a FAILED agent.
+     */
+    private String agentComplete(String systemPrompt, String userPrompt) throws Exception {
+        switch (resolveAgentEngine()) {
+            case "openclaw": return openClaw.complete(systemPrompt, userPrompt);
+            case "groq":     return groq.complete(systemPrompt, userPrompt);
+            case "local":    return localLlm.complete(systemPrompt, userPrompt);
+            default: throw new IllegalStateException(
+                    "No LLM engine is reachable. Configure OpenClaw, a Groq API key, "
+                    + "or a local LLM under Settings, then resume the agent.");
+        }
     }
 
     private List<String[]> extractCommands(String response) {
@@ -2240,6 +2302,72 @@ public class WebServer {
             ctx.contentType("application/json");
         });
 
+        // ── Long-running agents (STRETCH §5) ────────────────────
+        // List every agent (newest first) as compact summaries for the cards.
+        app.get("/api/agents", ctx -> {
+            com.google.gson.JsonArray arr = new com.google.gson.JsonArray();
+            for (com.sentient.agent.AgentRecord r : agents.list()) arr.add(r.summaryJson());
+            JsonObject out = new JsonObject();
+            out.add("agents", arr);
+            out.addProperty("engine", resolveAgentEngine());
+            ctx.result(out.toString());
+            ctx.contentType("application/json");
+        });
+
+        // Create + start a new agent. Body: {goal, maxTokens?, maxSteps?, maxMinutes?, maxReviewRounds?}.
+        app.post("/api/agents", ctx -> {
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            String goal = getStr(body, "goal", "").trim();
+            if (goal.isEmpty()) {
+                ctx.status(400).result("{\"error\":\"'goal' required\"}");
+                return;
+            }
+            int maxMinutes = getInt(body, "maxMinutes", 0);
+            long maxWall = maxMinutes > 0 ? (long) maxMinutes * 60_000L : 0L;
+            com.sentient.agent.AgentRecord r = agents.create(
+                    goal, getInt(body, "maxTokens", 0), getInt(body, "maxSteps", 0), maxWall,
+                    getInt(body, "maxReviewRounds", -1));
+            ctx.result(r.fullJson().toString());
+            ctx.contentType("application/json");
+        });
+
+        // Full detail incl. steps, prompts, results, artefacts, event log.
+        app.get("/api/agents/{id}", ctx -> {
+            com.sentient.agent.AgentRecord r = agents.get(ctx.pathParam("id"));
+            if (r == null) { ctx.status(404).result("{\"error\":\"not found\"}"); return; }
+            ctx.result(r.fullJson().toString());
+            ctx.contentType("application/json");
+        });
+
+        app.post("/api/agents/{id}/cancel", ctx -> {
+            boolean ok = agents.cancel(ctx.pathParam("id"));
+            ctx.result("{\"cancelled\":" + ok + "}");
+            ctx.contentType("application/json");
+        });
+
+        app.post("/api/agents/{id}/resume", ctx -> {
+            boolean ok = agents.resume(ctx.pathParam("id"));
+            ctx.result("{\"resumed\":" + ok + "}");
+            ctx.contentType("application/json");
+        });
+
+        app.delete("/api/agents/{id}", ctx -> {
+            boolean ok = agents.delete(ctx.pathParam("id"));
+            ctx.result("{\"deleted\":" + ok + "}");
+            ctx.contentType("application/json");
+        });
+
+        // Raw artefact body (report.md / summary.md), served with its own mime.
+        app.get("/api/agents/{id}/artefact/{name}", ctx -> {
+            com.sentient.agent.AgentRecord r = agents.get(ctx.pathParam("id"));
+            if (r == null) { ctx.status(404).result("not found"); return; }
+            com.sentient.agent.AgentRecord.Artefact a = r.artefact(ctx.pathParam("name"));
+            if (a == null) { ctx.status(404).result("no such artefact"); return; }
+            ctx.contentType(a.mime == null || a.mime.isBlank() ? "text/plain" : a.mime);
+            ctx.result(a.body == null ? "" : a.body);
+        });
+
         // ── Devices (browser tabs / clients) ───────────────────
         app.get("/api/devices", ctx -> {
             com.google.gson.JsonArray arr = new com.google.gson.JsonArray();
@@ -3005,6 +3133,11 @@ public class WebServer {
     private static String getStr(JsonObject obj, String key, String def) {
         if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return def;
         try { return obj.get(key).getAsString(); } catch (Exception e) { return def; }
+    }
+
+    private static int getInt(JsonObject obj, String key, int def) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return def;
+        try { return obj.get(key).getAsInt(); } catch (Exception e) { return def; }
     }
 
     // ── Broadcast to all WS clients ─────────────────────

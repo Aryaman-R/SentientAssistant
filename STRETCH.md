@@ -174,7 +174,22 @@ engines, so commands like `[CMD:ADD_TASK]` still work.
 
 ---
 
-## 5. Long-running agent runtime
+## 5. Long-running agent runtime ✅ *runtime shipped (text artefacts; tool use deferred)*
+
+**Shipped.** An `AGENTS` tab + `AgentRuntime` on master: give a goal in natural
+language, a background worker plans → executes each step → summarises, and the
+work survives closing the tab / restarting master (interrupted agents park as
+`PAUSED` and resume from the first unfinished step). Live plan tree with a
+per-step audit trail (exact prompt + output), token/cost/step meter, stop /
+resume / delete, downloadable `report.md` / `summary.md` artefacts, and an event
+log. The chat LLM can launch one with `[CMD:SPAWN_AGENT:<goal>]`. Three hard
+budget caps (tokens / steps / wallclock). A self-critique pass (critic →
+reviser, capped rounds, budget-bounded) can refine the deliverable. Persistence
+is one Gson JSON file per agent under `~/.sentient_agents/`; the whole runtime is
+verified offline by `AgentSelfTest`. **Safety posture:** the executor is a pure
+reasoning/drafting loop with no tool access and emits no `[CMD:…]` side effects,
+so v1 can't spend money or touch devices. Tool use is deliberately deferred
+behind a future per-tool consent gate.
 
 **Motivation.** Right now every chat turn is synchronous: you ask, the
 LLM answers, done. The interesting frontier is **work that takes

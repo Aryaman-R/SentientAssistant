@@ -219,6 +219,11 @@ public class GroqService {
                         "- [CMD:LAUNCH_APP:DeviceName|com.example.bundle] — launch a macOS app by bundle id (helper only).\n" +
                         "- [CMD:KEY_COMBO:DeviceName|cmd+space] — send a key combination on the named device (helper only).\n" +
                         "- [CMD:CLICK_AT:DeviceName|x,y] — click at screen coordinates on the named device (helper only).\n" +
+                        "— Agents (long-running background work):\n" +
+                        "- [CMD:SWITCH_AGENTS] — Switch to the Agents screen\n" +
+                        "- [CMD:SPAWN_AGENT:goal description] — Launch a background agent that plans and works toward the goal on its own (research, drafting, comparisons, multi-step writing). " +
+                        "Use ONLY when the user asks for substantial work that takes a while (e.g. 'research the best heat pump and have a comparison ready', 'draft three op-eds and pick the best'). " +
+                        "Reply with a short confirmation that you've started it; the work continues in the background and shows up in the Agents panel.\n" +
                         "— Conversation:\n" +
                         "- [CMD:CONTINUE_CONVERSATION] — Include this when you believe the user wants to keep talking "
                         +
@@ -308,6 +313,24 @@ public class GroqService {
                 "that would find great matching songs. Output ONLY the queries, one per line, " +
                 "no numbering, no explanations, no extra text.";
         return callGroqApi(CHAT_MODEL, prompt, null, null, systemPrompt);
+    }
+
+    /**
+     * Stateless single-shot completion for the agent runtime (STRETCH §5). No
+     * conversation history and no command-tag chat prompt — the caller supplies
+     * its own system prompt. Throws on a transport/provider failure so the agent
+     * loop aborts cleanly instead of mistaking an error banner for real output.
+     */
+    public String complete(String systemPrompt, String userPrompt) throws Exception {
+        if (!hasApiKey()) throw new IllegalStateException("Groq has no API key configured.");
+        String out = callGroqApi(CHAT_MODEL, userPrompt, null, null, systemPrompt);
+        if (isErrorReply(out)) throw new RuntimeException(out);
+        return out;
+    }
+
+    /** True when {@link #callGroqApi} returned one of its user-facing error banners. */
+    private static boolean isErrorReply(String s) {
+        return s == null || s.startsWith("Error:") || s.startsWith("Sorry,");
     }
 
     /**
