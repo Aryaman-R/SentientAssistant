@@ -22,8 +22,10 @@ import java.util.Map;
 
 /**
  * STRETCH §7: durable append-only event log. Every WS broadcast adds a line
- * here so the {@link BriefingService} has a training corpus + so retrospective
- * "what happened around 4 pm" queries are answerable.
+ * here as an audit trail. The read side ({@link #readSince}/{@link #typeHistogram})
+ * is the foundation for retrospective "what happened around 4 pm" queries and a
+ * future BriefingService anomaly corpus, but is not consumed yet — today the
+ * briefing engine renders purely from the profile (see BriefingService).
  *
  * <p>Stored at {@code ~/.sentient_events.ndjson}. Per-master only — does
  * NOT replicate over the mesh (an event stream containing chat turns and
@@ -80,9 +82,13 @@ public final class EventLog {
                 Path parent = file.getParent();
                 if (parent != null) Files.createDirectories(parent);
                 if (Files.exists(file) && Files.size(file) > ROTATE_BYTES) {
+                    // Second-precision stamp can collide if two rotations land in the
+                    // same wall-clock second — add a nano suffix so the move never
+                    // throws FileAlreadyExistsException and stalls rotation.
                     Path rotated = file.resolveSibling(
                             file.getFileName().toString() + "."
-                                    + LocalDateTime.now().format(STAMP));
+                                    + LocalDateTime.now().format(STAMP)
+                                    + "-" + (System.nanoTime() % 100_000));
                     Files.move(file, rotated);
                 }
                 Files.writeString(file, row.toString() + "\n", StandardCharsets.UTF_8,

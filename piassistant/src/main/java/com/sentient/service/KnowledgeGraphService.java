@@ -109,7 +109,7 @@ public class KnowledgeGraphService {
         synchronized (writeLock) {
             List<String> lines = new ArrayList<>();
             for (Triple t : mirror.values()) lines.add(gson.toJson(t));
-            Files.write(path, lines, StandardCharsets.UTF_8);
+            com.sentient.util.AtomicWrite.writeLines(path, lines);
         }
     }
 

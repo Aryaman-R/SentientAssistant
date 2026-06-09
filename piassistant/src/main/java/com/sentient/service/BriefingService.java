@@ -362,9 +362,7 @@ public final class BriefingService {
             JsonArray arr = new JsonArray();
             for (Briefing b : briefings) arr.add(b.toJson());
             root.add("briefings", arr);
-            Path parent = file.getParent();
-            if (parent != null) Files.createDirectories(parent);
-            Files.writeString(file, root.toString(), StandardCharsets.UTF_8);
+            com.sentient.util.AtomicWrite.writeString(file, root.toString());
         } catch (IOException e) {
             System.err.println("[BriefingService] persist failed: " + e.getMessage());
         }

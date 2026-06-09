@@ -76,6 +76,8 @@ public class MemoryService {
     private final ConcurrentLinkedDeque<Entry> mirror = new ConcurrentLinkedDeque<>();
     /** Average doc length, kept fresh for BM25. */
     private volatile double avgDocLen = 1.0;
+    /** Running sum of token counts across the mirror, so remember() needn't re-tokenise everything. */
+    private volatile long totalTokens = 0;
     private final Object writeLock = new Object();
 
     /** Singleton-ish handle for the LLM services to look up the current instance. */
@@ -112,23 +114,27 @@ public class MemoryService {
                     // skip corrupted line; keep going so one bad record doesn't lose the store
                 }
             }
-            recomputeAvgDocLen();
             // If the mirror grew beyond MAX_INDEXED, trim the oldest from memory only;
-            // the file still holds the full history.
+            // the file still holds the full history. Trim before recompute so the
+            // running token total reflects the trimmed mirror.
             while (mirror.size() > MAX_INDEXED) mirror.pollFirst();
+            recomputeAvgDocLen();
         } catch (IOException e) {
             System.err.println("[Memory] Could not load store: " + e.getMessage());
         }
     }
 
+    /** Full O(N) recompute of the running token total + average. Used on load and
+     *  after bulk deletes; the hot remember() path updates the total incrementally. */
     private void recomputeAvgDocLen() {
         long total = 0;
-        long n = 0;
-        for (Entry e : mirror) {
-            total += tokenize(e.content).size();
-            n++;
-        }
-        avgDocLen = n == 0 ? 1.0 : Math.max(1.0, (double) total / n);
+        for (Entry e : mirror) total += tokenize(e.content).size();
+        totalTokens = total;
+        avgDocLen = mirror.isEmpty() ? 1.0 : Math.max(1.0, (double) total / mirror.size());
+    }
+
+    private void refreshAvgFromTotal() {
+        avgDocLen = mirror.isEmpty() ? 1.0 : Math.max(1.0, (double) totalTokens / mirror.size());
     }
 
     private void appendLine(Entry e) throws IOException {
@@ -146,7 +152,7 @@ public class MemoryService {
         synchronized (writeLock) {
             List<String> lines = new ArrayList<>();
             for (Entry e : mirror) lines.add(gson.toJson(e));
-            Files.write(path, lines, StandardCharsets.UTF_8);
+            com.sentient.util.AtomicWrite.writeLines(path, lines);
         }
     }
 
@@ -166,9 +172,15 @@ public class MemoryService {
         e.content = content.trim();
         e.id = idFor(e.ts, e.content);
         e.tags = autoTag(e.content);
+        // Incremental avg-doc-len update: tokenise only the new entry (+ any trimmed
+        // one), not the whole 5000-entry mirror on every chat turn.
+        totalTokens += tokenize(e.content).size();
         mirror.add(e);
-        while (mirror.size() > MAX_INDEXED) mirror.pollFirst();
-        recomputeAvgDocLen();
+        while (mirror.size() > MAX_INDEXED) {
+            Entry old = mirror.pollFirst();
+            if (old != null) totalTokens -= tokenize(old.content).size();
+        }
+        refreshAvgFromTotal();
         try {
             appendLine(e);
         } catch (IOException ioe) {
@@ -193,7 +205,13 @@ public class MemoryService {
             double s = scoreEntry(snapshot.get(i), qTokens, idf, now);
             if (s > 0) scored.add(new double[]{i, s});
         }
-        scored.sort((a, b) -> Double.compare(b[1], a[1]));
+        scored.sort((a, b) -> {
+            int c = Double.compare(b[1], a[1]);
+            if (c != 0) return c;
+            // Tie-break newest-first (the snapshot is oldest-first, so a stable sort
+            // alone would return oldest-first, contradicting the contract).
+            return Long.compare(snapshot.get((int) b[0]).ts, snapshot.get((int) a[0]).ts);
+        });
 
         List<Entry> out = new ArrayList<>();
         for (int i = 0; i < Math.min(k, scored.size()); i++) {
