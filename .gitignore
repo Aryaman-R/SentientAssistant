@@ -6,11 +6,20 @@
 *.class
 target/
 piassistant/target/
+# Maven shade plugin generated artefact
+dependency-reduced-pom.xml
+
+# JVM crash dumps
+hs_err_pid*.log
+replay_pid*.log
 
 # IDE
 .idea/
 *.iml
 .vscode/
+*.code-workspace
+nbactions.xml
+nb-configuration.xml
 
 # OS
 .DS_Store
@@ -18,6 +27,8 @@ Thumbs.db
 
 # User data
 user_profile.json
+# Runtime state files (all live under $HOME, but ignore any that leak into the tree)
+.sentient_*
 
 claude
 claude/
