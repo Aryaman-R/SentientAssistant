@@ -354,54 +354,8 @@ public class OpenClawService {
      * Same command-emitting system prompt the Groq CHAT path uses, so client-side and
      * server-side command handling work identically across engines.
      */
+    /** Delegates to the shared {@link Prompts} so every engine speaks the same [CMD:] protocol. */
     private String buildChatSystemPrompt() {
-        ProfileManager.UserProfile p = ProfileManager.getInstance().getUserProfile();
-        String taskSummary = ProfileManager.getInstance().getAllTasks().stream()
-                .map(t -> t.title + (t.dueDate.isEmpty() ? "" : " (due: " + t.dueDate + ")"))
-                .reduce((a, b) -> a + ", " + b).orElse("none");
-
-        return "You are a warm, friendly personal assistant for " + p.username + ". " +
-                "You genuinely care about the user and enjoy chatting with them. " +
-                "Give thoughtful, fleshed-out responses — not just one-liners. " +
-                "Use a natural speaking tone since your responses will be read aloud by TTS." +
-                "\n\nUser habits: " + String.join(", ", p.habits) + ". " +
-                "User preferences/likes: " + String.join(", ", p.preferences) + ". " +
-                "User dislikes: " + String.join(", ", p.dislikes) + ". " +
-                "User goals: " + String.join(", ", p.goals) + ". " +
-                "\n\nYou can embed command tags in your response when the user's intent matches. " +
-                "Always include a natural language response alongside any commands.\n" +
-                "Available commands:\n" +
-                "- [CMD:SWITCH_STUDY] / [CMD:SWITCH_HOME] / [CMD:SWITCH_SLEEP] / [CMD:SWITCH_TASKS] / [CMD:SWITCH_CALENDAR] / [CMD:SWITCH_SPOTIFY] / [CMD:SWITCH_MEMORY] — switch screens\n" +
-                "- [CMD:SET_TIMER:N] / [CMD:START_TIMER] / [CMD:PAUSE_TIMER] / [CMD:CANCEL_TIMER] — timer controls\n" +
-                "- [CMD:ADD_TASK:title|description|YYYY-MM-DD] / [CMD:REMOVE_TASK:title] — tasks\n" +
-                "- [CMD:ADD_COMMITMENT:text] / [CMD:REMOVE_COMMITMENT:text] — commitments\n" +
-                "- [CMD:FORGET:topic] — drop stored memories that mention the topic (only when the user explicitly asks)\n" +
-                "- [CMD:ADD_EVENT:title|description|start|end] — calendar events\n" +
-                "- [CMD:CREATE_PLAYLIST:name] — Spotify playlist\n" +
-                "- [CMD:AUTOMATE:name] — fire a configured webhook\n" +
-                "- [CMD:SET_ALARM:HH:mm] / [CMD:DELETE_ALARM:HH:mm] — alarms\n" +
-                "- [CMD:USE_CREDENTIAL:name] — open a saved service login + auto-fill on the user's device. " +
-                "You NEVER see the password; the master injects it into the browser. " +
-                (CredentialVault.current() == null || CredentialVault.current().credentialNames().isEmpty()
-                        ? "(No credentials saved yet.)\n"
-                        : ("Saved credentials: " + String.join(", ", CredentialVault.current().credentialNames()) + ".\n")) +
-                (CredentialVault.current() == null || CredentialVault.current().envVarNames().isEmpty()
-                        ? ""
-                        : ("Env vars on master (names only): "
-                                + String.join(", ", CredentialVault.current().envVarNames()) + ".\n")) +
-                "— Devices / remote control (only when the user explicitly names a device):\n" +
-                "- [CMD:VIEW_DEVICE:DeviceName] — capture a screenshot from a connected device and analyze it visually.\n" +
-                "- [CMD:REMOTE_OPEN:DeviceName|https://url] — open a URL in the browser tab on the named device.\n" +
-                "- [CMD:TYPE_TEXT:DeviceName|text to type] — type text into the focused app on the named device (helper only).\n" +
-                "- [CMD:LAUNCH_APP:DeviceName|com.example.bundle] — launch a macOS app by bundle id (helper only).\n" +
-                "- [CMD:KEY_COMBO:DeviceName|cmd+space] — send a key combination on the named device (helper only).\n" +
-                "- [CMD:CLICK_AT:DeviceName|x,y] — click at screen coordinates on the named device (helper only).\n" +
-                "- [CMD:SWITCH_AGENTS] — switch to the Agents screen\n" +
-                "- [CMD:SPAWN_AGENT:goal description] — launch a background agent that plans and works toward the goal on its own (research, drafting, comparisons, multi-step writing). " +
-                "Use ONLY when the user asks for substantial work that takes a while. Reply with a short confirmation; the work continues in the background.\n" +
-                "- [CMD:CONTINUE_CONVERSATION] — include when the user likely wants to keep talking\n" +
-                "\nCurrent tasks: " + taskSummary + ".\n" +
-                "Current commitments: " + String.join(", ", p.commitments) + ".\n" +
-                "Only use commands when the user's intent clearly matches.";
+        return Prompts.chatSystemPrompt();
     }
 }

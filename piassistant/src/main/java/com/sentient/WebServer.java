@@ -721,6 +721,15 @@ public class WebServer {
         broadcast(msg);
     }
 
+    /** Broadcast a {@code {type:"command", action, param}} message to every client. */
+    private void broadcastCommand(String action, String param) {
+        JsonObject cmdMsg = new JsonObject();
+        cmdMsg.addProperty("type", "command");
+        cmdMsg.addProperty("action", action);
+        if (param != null) cmdMsg.addProperty("param", param);
+        broadcast(cmdMsg);
+    }
+
     private void broadcastDeviceList() {
         JsonObject msg = new JsonObject();
         msg.addProperty("type", "device_list");
@@ -1035,6 +1044,42 @@ public class WebServer {
                     cmdMsg.addProperty("param", commitText);
                     broadcast(cmdMsg);
                     continue;
+                }
+
+                // Profile mutations — persist facts the user tells the assistant about
+                // themselves. All advertised in Prompts; previously these tags silently
+                // no-opped because the live chat path had no handler (only the now-deleted
+                // DashboardView did). Mirrors the ADD_COMMITMENT handler above.
+                if ("SET_USERNAME".equals(cmd[0]) && cmd[1] != null && !cmd[1].isBlank()) {
+                    String name = cmd[1].trim();
+                    ProfileManager.getInstance().setUsername(name);
+                    broadcastCommand("SET_USERNAME", name);
+                    continue;
+                }
+                if ("SET_RESTRICTION".equals(cmd[0]) && cmd[1] != null) {
+                    boolean on = cmd[1].trim().equalsIgnoreCase("ON")
+                            || cmd[1].trim().equalsIgnoreCase("TRUE");
+                    ProfileManager.getInstance().setRestrictionMode(on);
+                    broadcastCommand("SET_RESTRICTION", on ? "ON" : "OFF");
+                    continue;
+                }
+                if (cmd[1] != null && !cmd[1].isBlank()) {
+                    ProfileManager pm = ProfileManager.getInstance();
+                    String pv = cmd[1].trim();
+                    boolean profileHandled = true;
+                    switch (cmd[0]) {
+                        case "ADD_HABIT":      pm.addHabit(pv);      break;
+                        case "ADD_PREFERENCE": pm.addPreference(pv); break;
+                        case "ADD_DISLIKE":    pm.addDislike(pv);    break;
+                        case "ADD_GOAL":       pm.addGoal(pv);       break;
+                        case "ADD_NICKNAME":   pm.addNickname(pv);   break;
+                        case "ADD_NOTE":       pm.addNote(pv);       break;
+                        default:               profileHandled = false;
+                    }
+                    if (profileHandled) {
+                        broadcastCommand(cmd[0], pv);
+                        continue;
+                    }
                 }
 
                 // Handle USE_CREDENTIAL server-side — send the password to the
