@@ -1448,6 +1448,12 @@ public class WebServer {
                             broadcast(recMsg);
                         }
                     }
+
+                    // Temp WAV is fully consumed now (bytes already broadcast + any
+                    // server playback done). Delete it so an always-on server doesn't
+                    // fill the temp dir — deleteOnExit alone only fires at JVM shutdown.
+                    try { java.nio.file.Files.deleteIfExists(audioResult.file.toPath()); }
+                    catch (Exception ignored) {}
                 });
                 audioThread.setDaemon(true);
                 turn.audioThread = audioThread;

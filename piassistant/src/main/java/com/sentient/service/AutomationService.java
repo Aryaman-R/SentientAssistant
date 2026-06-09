@@ -85,9 +85,24 @@ public class AutomationService {
      * Use the .env file for permanent configuration.
      */
     public void registerWebhook(String name, String url) {
-        if (name != null && !name.isBlank() && url != null && !url.isBlank()) {
-            runtimeWebhooks.put(normalise(name), url);
-            System.out.println("[Automation] Registered webhook: " + name);
+        if (name == null || name.isBlank() || url == null || url.isBlank()) return;
+        // Only http(s) — reject file://, gopher://, etc. so a registration call can't
+        // make the server fetch arbitrary URI schemes (the outbound call still funnels
+        // through EgressClient's "automation" toggle for destination control).
+        if (!isHttpUrl(url)) {
+            System.err.println("[Automation] Rejected non-http(s) webhook URL for '" + name + "'");
+            return;
+        }
+        runtimeWebhooks.put(normalise(name), url.trim());
+        System.out.println("[Automation] Registered webhook: " + name);
+    }
+
+    private static boolean isHttpUrl(String url) {
+        try {
+            String scheme = URI.create(url.trim()).getScheme();
+            return scheme != null && (scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"));
+        } catch (Exception e) {
+            return false;
         }
     }
 
