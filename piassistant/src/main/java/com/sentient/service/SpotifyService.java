@@ -166,7 +166,10 @@ public class SpotifyService {
         return refreshAccessToken();
     }
 
-    private boolean refreshAccessToken() {
+    private synchronized boolean refreshAccessToken() {
+        // Another thread may have refreshed while we waited for the lock (two requests
+        // both hitting a 401). Don't double-refresh + race the token fields / token file.
+        if (!accessToken.isBlank() && System.currentTimeMillis() < tokenExpiresAt - 60_000) return true;
         try {
             String body = "grant_type=refresh_token&refresh_token=" + enc(refreshToken);
             HttpResponse<String> r = EgressClient.global().send(

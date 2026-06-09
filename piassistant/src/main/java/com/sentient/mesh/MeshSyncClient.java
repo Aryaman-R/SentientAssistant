@@ -351,18 +351,30 @@ public final class MeshSyncClient implements AutoCloseable {
 
     // ── Helpers ─────────────────────────────────────────
 
+    private final Object sendLock = new Object();
+    /** Tail of the outbound send chain — see {@link #send(JsonObject)}. */
+    private java.util.concurrent.CompletableFuture<Void> sendChain =
+            java.util.concurrent.CompletableFuture.completedFuture(null);
+
     private void send(JsonObject obj) {
         WebSocket s = ws.get();
         if (s == null) {
             fail("not_connected", "WebSocket not open");
             return;
         }
-        try {
-            s.sendText(obj.toString(), true).whenComplete((v, err) -> {
-                if (err != null) fail("send", err.getMessage());
-            });
-        } catch (Exception e) {
-            fail("send", e.getMessage());
+        String text = obj.toString();
+        // java.net.http.WebSocket forbids a second sendText until the previous
+        // send's CompletableFuture completes (else IllegalStateException:
+        // "Send pending"). Sends come from two threads (the message handler and
+        // the gossip op-listener), so chain them: each waits for the prior to
+        // finish before issuing the next. A failed send is swallowed so it can't
+        // wedge the chain.
+        synchronized (sendLock) {
+            sendChain = sendChain.thenCompose(ignored ->
+                    s.sendText(text, true).handle((ws2, err) -> {
+                        if (err != null) fail("send", err.getMessage());
+                        return (Void) null;
+                    }));
         }
     }
 

@@ -36,6 +36,8 @@ public final class AgentSelfTest {
             testTokenAccounting();
             testBudgetAbort();
             testCancelMidRun();
+            testDeleteMidRun();
+            testShutdownParks();
             testPersistenceReload();
             testCrashRecovery();
             testResumeSkipsDoneSteps();
@@ -181,6 +183,75 @@ public final class AgentSelfTest {
             AgentRecord done = awaitTerminal(store, created.id, 10_000);
             require(done.status == Status.CANCELLED, "ends CANCELLED, was " + done.status);
             require(done.endedAt > 0, "cancel sets endedAt");
+        } finally {
+            cleanup(dir);
+        }
+    }
+
+    // ── Delete while running: tombstone drops the late save (no resurrection) ──
+
+    private static void testDeleteMidRun() throws Exception {
+        Path dir = Files.createTempDirectory("agent-test-");
+        try {
+            AgentStore store = new AgentStore(dir);
+            CountDownLatch step1Started = new CountDownLatch(1);
+            CountDownLatch proceed = new CountDownLatch(1);
+
+            AgentLlm blockingStub = (sys, user) -> {
+                if (sys.contains("planning module")) return "1. Only step — do the thing";
+                if (sys.contains("execution module")) {
+                    step1Started.countDown();
+                    proceed.await(5, TimeUnit.SECONDS); // hold inside step 1 until released
+                    return "did the thing";
+                }
+                return "summary";
+            };
+            AgentRuntime rt = new AgentRuntime(store, blockingStub, r -> {});
+            AgentRecord created = rt.create("delete me");
+
+            require(step1Started.await(5, TimeUnit.SECONDS), "worker entered step 1");
+            require(rt.delete(created.id), "delete accepted while running");
+            require(store.load(created.id) == null, "file gone immediately after delete");
+
+            proceed.countDown(); // let the worker finish; its in-flight saves must NOT recreate the file
+            // Poll a 1s window: a tombstoned agent must never be resurrected by a late persist.
+            for (int i = 0; i < 20; i++) {
+                require(store.load(created.id) == null,
+                        "deleted agent stays deleted — late save was tombstoned, not resurrected");
+                Thread.sleep(50);
+            }
+        } finally {
+            cleanup(dir);
+        }
+    }
+
+    // ── shutdown() parks a mid-flight agent as PAUSED for the next boot ──
+
+    private static void testShutdownParks() throws Exception {
+        Path dir = Files.createTempDirectory("agent-test-");
+        try {
+            AgentStore store = new AgentStore(dir);
+            // A record that looks RUNNING at shutdown time (no live worker — we test
+            // the parking loop deterministically, mirroring testCrashRecovery).
+            AgentRecord r = new AgentRecord();
+            r.id = "agt_running";
+            r.goal = "long task";
+            r.status = Status.RUNNING;
+            r.createdAt = System.currentTimeMillis();
+            Step s = new Step();
+            s.id = "s1"; s.title = "in-flight"; s.status = StepStatus.RUNNING;
+            r.steps.add(s);
+            store.save(r);
+
+            AgentRuntime rt = new AgentRuntime(store, deterministicStub(), x -> {});
+            rt.shutdown();
+
+            AgentRecord parked = store.load("agt_running");
+            require(parked != null && parked.status == Status.PAUSED,
+                    "shutdown parks a RUNNING agent as PAUSED, was "
+                            + (parked == null ? "null" : parked.status));
+            require(parked.steps.get(0).status == StepStatus.PENDING,
+                    "in-flight step reset to PENDING for resume");
         } finally {
             cleanup(dir);
         }

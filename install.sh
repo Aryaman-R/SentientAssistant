@@ -112,7 +112,7 @@ if ! command -v mvn >/dev/null 2>&1; then
 fi
 
 # ── 4. Get the source ─────────────────────────────────────────────────────
-if [ -d "piassistant" ] && [ -f "pom.xml" -o -f "piassistant/pom.xml" ]; then
+if [ -f "piassistant/pom.xml" ]; then
     info "Already in a SentientAssistant checkout — using current directory."
     INSTALL_DIR="$(pwd)"
 elif [ -d "$INSTALL_DIR/.git" ]; then

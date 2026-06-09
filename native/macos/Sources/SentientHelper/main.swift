@@ -236,11 +236,12 @@ final class HelperClient: NSObject, URLSessionWebSocketDelegate {
     func buildURL() -> URL? {
         let scheme: String
         if config.insecure || config.host.hasPrefix("localhost") || config.host.hasPrefix("127.0.0.1") {
+            // Localhost / explicit --insecure: plain ws is fine.
             scheme = "ws"
         } else {
-            // Tailscale hostnames are reachable over plain ws on the tailnet, but if
-            // the user pointed at a public host they probably want wss.
-            scheme = "ws"
+            // Remote host without --insecure: use wss so the auth token isn't sent in
+            // cleartext over the public internet (matches the README's documented default).
+            scheme = "wss"
         }
         var s = "\(scheme)://\(config.host)/helper"
         if !config.token.isEmpty {

@@ -45,7 +45,7 @@ public final class MeshExclusionScenario {
         try {
             testExcludedPathsNeverEnterOpLog();
             testPerMasterFilesUntouched();
-            testAntiReplayDropsAncientOps();
+            testStaleOpsAreLwwIgnoredButPersisted();
             System.out.println("[MeshExclusionScenario] all checks PASSED");
         } catch (AssertionError ae) {
             System.err.println("[MeshExclusionScenario] FAILED: " + ae.getMessage());
@@ -59,9 +59,16 @@ public final class MeshExclusionScenario {
         }
     }
 
-    // ── Test 3: anti-replay rejects ops with HLC.wall far in the past ──
+    // ── Test 3: stale (out-of-order) ops lose under LWW but are NOT dropped ──
+    //
+    // A previous "anti-replay" window discarded any op whose HLC.wall was more
+    // than 5 min behind the per-origin high-water mark. That silently broke
+    // strong-eventual-consistency: a legitimately old op relayed via a third
+    // master would be dropped forever and never re-derived. Correct behaviour:
+    // ingest + persist every non-duplicate op and let LWW pick the winner.
+    // Replay protection is the lossless op-id dedup, nothing else.
 
-    private static void testAntiReplayDropsAncientOps() throws Exception {
+    private static void testStaleOpsAreLwwIgnoredButPersisted() throws Exception {
         Path home = Files.createTempDirectory("mesh-replay-");
         Path oplogPath = home.resolve(".sentient_mesh_oplog.ndjson");
         String myId = MasterId.load(home.resolve(".sentient_master_id"));
@@ -70,11 +77,10 @@ public final class MeshExclusionScenario {
         ReplicatedDoc doc = new ReplicatedDoc(myId, log);
         doc.load();
 
-        // Build two ops that look like they came from another master "peer-1".
         long now = System.currentTimeMillis();
-        long longAgo = now - (60L * 60 * 1000); // 1 hour ago — past the 5-min tolerance.
+        long longAgo = now - (60L * 60 * 1000); // 1 hour ago
 
-        // Fresh op — should be accepted.
+        // Fresh op — accepted + materialized.
         HLC freshHlc = new HLC(now, 0, "peer-1");
         Op fresh = Op.lwwSet(freshHlc, "profile.username",
                 new com.google.gson.JsonPrimitive("peer-1-user"), "peer-1");
@@ -82,28 +88,23 @@ public final class MeshExclusionScenario {
         require("peer-1-user".equals(doc.state().lwwString("profile.username", "")),
                 "fresh op materialized");
 
-        // Ancient op from the SAME origin — should be rejected as replay.
+        // Stale op from the SAME origin: LWW must ignore it (older HLC) without
+        // clobbering state — but it must STILL be persisted so the mesh converges.
         HLC ancientHlc = new HLC(longAgo, 0, "peer-1");
         Op ancient = Op.lwwSet(ancientHlc, "profile.username",
-                new com.google.gson.JsonPrimitive("attacker"), "peer-1");
+                new com.google.gson.JsonPrimitive("stale-value"), "peer-1");
         boolean changed = doc.applyRemote(ancient);
-        require(!changed, "ancient replay rejected (return=false)");
+        require(!changed, "stale op is LWW-ignored (no register change)");
         require("peer-1-user".equals(doc.state().lwwString("profile.username", "")),
-                "ancient replay did NOT clobber state");
-        require(doc.suspiciousReplaysCount() == 1L,
-                "suspicious-replays counter incremented; got " + doc.suspiciousReplaysCount());
+                "stale op did NOT clobber the newer value");
+        require(log.contains(ancient.id),
+                "stale op STILL persisted to the op log (convergence preserved, not dropped)");
 
-        // Ancient op from a DIFFERENT origin — should be accepted (no prior
-        // baseline). CRDT semantics still let LWW pick the winner naturally.
-        HLC otherHlc = new HLC(longAgo, 0, "peer-2");
-        Op other = Op.lwwSet(otherHlc, "profile.notes",
-                new com.google.gson.JsonPrimitive("first contact with peer-2"),
-                "peer-2");
-        require(doc.applyRemote(other),
-                "old op from a new origin accepted (peer-2 has no prior baseline)");
+        // The ONLY thing dedup drops is an exact replay of the same op id.
+        require(!doc.applyRemote(ancient), "exact replay (same op id) is a no-op");
 
         cleanup(home);
-        System.out.println("[MeshExclusionScenario] anti-replay rejected 1 ancient op cleanly");
+        System.out.println("[MeshExclusionScenario] stale ops LWW-ignored but persisted (no lossy drop)");
     }
 
     // ── Test 1: forbidden paths never appear in the op log ──
@@ -130,12 +131,23 @@ public final class MeshExclusionScenario {
             doc.addToSet("profile.goals", "goal-" + i);
         }
 
-        // Now scan the entire op log and verify NO line carries a target with
-        // a forbidden prefix.
+        // Defence in depth: the local mutators must now REFUSE excluded paths
+        // outright (return null), not merely rely on callers being careful.
+        require(doc.setLwwString("vault.openai_key", "sk-should-be-refused") == null,
+                "vault.* write must be refused by the mutator");
+        require(doc.setLwwInt("auth.failedAttempts", 3) == null,
+                "auth.* write must be refused by the mutator");
+        require(doc.addToSet("credentials.services", "github") == null,
+                "credentials.* write must be refused by the mutator");
+
+        // Now scan the entire op log and verify NO line carries a path with a
+        // forbidden prefix. (Ops serialize the location under the "path" key —
+        // the previous scan looked for "target", which ops never emit, so the
+        // tripwire silently always passed.)
         List<String> forbiddenLines = new ArrayList<>();
         for (String line : Files.readAllLines(oplogPath, StandardCharsets.UTF_8)) {
             for (String prefix : FORBIDDEN_PREFIXES) {
-                if (line.contains("\"target\":\"" + prefix)) {
+                if (line.contains("\"path\":\"" + prefix)) {
                     forbiddenLines.add(line);
                 }
             }

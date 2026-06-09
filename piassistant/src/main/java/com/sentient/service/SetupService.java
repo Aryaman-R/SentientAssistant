@@ -69,8 +69,6 @@ public class SetupService {
     static {
         ENV_WHITELIST = new LinkedHashSet<>();
         ENV_WHITELIST.add("GROQ_API_KEY");
-        ENV_WHITELIST.add("OPENAI_API_KEY");
-        ENV_WHITELIST.add("GEMINI_API_KEY");
         ENV_WHITELIST.add("SPOTIFY_CLIENT_ID");
         ENV_WHITELIST.add("SPOTIFY_CLIENT_SECRET");
         ENV_WHITELIST.add("GOOGLE_CLIENT_ID");
@@ -279,6 +277,11 @@ public class SetupService {
     public void setEnvValue(String key, String value) throws IOException {
         if (!ENV_WHITELIST.contains(key)) {
             throw new IllegalArgumentException("Key not allowed: " + key);
+        }
+        // Reject CR/LF so a value can't inject an extra .env line (and thus a key
+        // outside the whitelist, e.g. "sk-real\nGROQ_API_KEY=attacker").
+        if (value != null && (value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0)) {
+            throw new IllegalArgumentException("Value must not contain newlines");
         }
         ensureEnvFileExists();
         Map<String, String> values = readEnvFile();

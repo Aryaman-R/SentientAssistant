@@ -85,9 +85,18 @@ public class WebServer {
     private String currentSessionId = "";
 
     // Response control — for stop/interrupt
-    private volatile boolean responseActive = false;
-    private volatile Thread activeStreamThread;
-    private volatile Thread activeAudioThread;
+    /**
+     * Per-turn response control. Each chat turn gets its own {@code Turn} so a
+     * finishing or stopped turn can't clobber another in-flight turn's pacing or
+     * threads (multiple tabs, or voice + web at once). {@link #currentTurn} points
+     * at the most recent turn — the one a "stop" cancels.
+     */
+    private static final class Turn {
+        volatile boolean active = true;
+        volatile Thread streamThread;
+        volatile Thread audioThread;
+    }
+    private volatile Turn currentTurn;
 
     public WebServer() {
         this.groq = new GroqService();
@@ -186,13 +195,16 @@ public class WebServer {
         // STRETCH §7: kick the briefing scheduler.
         briefings.start();
 
-        // Open browser automatically
+        // Open browser automatically (best-effort, all three desktop OSes).
         try {
             String os = System.getProperty("os.name").toLowerCase();
+            String url = "http://localhost:" + PORT;
             if (os.contains("mac")) {
-                Runtime.getRuntime().exec(new String[] { "open", "http://localhost:" + PORT });
+                Runtime.getRuntime().exec(new String[] { "open", url });
+            } else if (os.contains("win")) {
+                Runtime.getRuntime().exec(new String[] { "rundll32", "url.dll,FileProtocolHandler", url });
             } else if (os.contains("linux")) {
-                Runtime.getRuntime().exec(new String[] { "xdg-open", "http://localhost:" + PORT });
+                Runtime.getRuntime().exec(new String[] { "xdg-open", url });
             }
         } catch (Exception ignored) {
         }
@@ -267,6 +279,13 @@ public class WebServer {
             JsonObject body = ctx.body() == null || ctx.body().isBlank()
                     ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
             String pw = getStr(body, "password", "");
+            // Changing an existing password requires proving knowledge of the current
+            // one — a stolen/borrowed device token alone must not be able to rotate the
+            // master password and lock everyone else out.
+            if (auth.isPasswordSet() && !auth.checkPassword(getStr(body, "currentPassword", ""))) {
+                ctx.status(401).result("{\"error\":\"Current password is incorrect.\"}");
+                return;
+            }
             auth.setPassword(pw);
             JsonObject out = new JsonObject();
             out.addProperty("success", true);
@@ -393,7 +412,7 @@ public class WebServer {
                         String fileName = msg.has("fileName") ? msg.get("fileName").getAsString() : null;
                         String fileType = msg.has("fileType") ? msg.get("fileType").getAsString() : null;
                         String engine = msg.has("engine") ? msg.get("engine").getAsString() : "groq";
-                        handleChat(text, !isWeb, modelOverride, imageBase64, fileName, fileType, engine);
+                        handleChat(text, !isWeb, modelOverride, imageBase64, fileName, fileType, engine, ctx.sessionId());
                         break;
                     case "record":
                         if (listener != null)
@@ -411,10 +430,17 @@ public class WebServer {
                     case "init":
                         String sid = msg.has("sessionId") ? msg.get("sessionId").getAsString() : "";
                         if (!sid.equals(currentSessionId)) {
+                            // Conversation history is shared (single-user design). Only reset it
+                            // when this is the sole connected client — a genuine fresh session /
+                            // reconnect. A second concurrent tab must NOT wipe the first tab's
+                            // in-flight conversation. (Full per-session history is a future item.)
+                            boolean soleClient = clients.size() <= 1;
                             currentSessionId = sid;
-                            groq.extractSessionProfile();
-                            groq.clearHistory();
-                            
+                            if (soleClient) {
+                                groq.extractSessionProfile();
+                                groq.clearHistory();
+                            }
+
                             String username = ProfileManager.getInstance().getUserProfile().username;
                             JsonObject welcome = new JsonObject();
                             welcome.addProperty("type", "system");
@@ -620,15 +646,7 @@ public class WebServer {
      * Returns null when no browser device with that name is currently connected.
      */
     private String lookupDeviceSession(String name) {
-        if (name == null) return null;
-        String want = name.trim();
-        if (want.isEmpty()) return null;
-        for (java.util.Map.Entry<String, JsonObject> e : deviceMeta.entrySet()) {
-            JsonObject m = e.getValue();
-            String n = m != null && m.has("name") ? m.get("name").getAsString() : "";
-            if (want.equalsIgnoreCase(n)) return e.getKey();
-        }
-        return null;
+        return lookupByName(deviceMeta, name);
     }
 
     /**
@@ -636,20 +654,20 @@ public class WebServer {
      * Returns null when no helper with that name is currently connected.
      */
     private String lookupHelperSession(String name) {
+        return lookupByName(helperMeta, name);
+    }
+
+    /** Shared by {@link #lookupDeviceSession}/{@link #lookupHelperSession}: case-insensitive name → session id. */
+    private static String lookupByName(java.util.Map<String, JsonObject> meta, String name) {
         if (name == null) return null;
         String want = name.trim();
         if (want.isEmpty()) return null;
-        for (java.util.Map.Entry<String, JsonObject> e : helperMeta.entrySet()) {
+        for (java.util.Map.Entry<String, JsonObject> e : meta.entrySet()) {
             JsonObject m = e.getValue();
             String n = m != null && m.has("name") ? m.get("name").getAsString() : "";
             if (want.equalsIgnoreCase(n)) return e.getKey();
         }
         return null;
-    }
-
-    /** Send a message to a single browser WS session. */
-    private void forwardToSession(String sessionId, JsonObject msg) {
-        sendToSession(sessionId, msg);
     }
 
     /** Send a message to a single native helper WS session. */
@@ -668,6 +686,15 @@ public class WebServer {
                 return;
             }
         }
+    }
+
+    /** True when a browser WS session with this id is currently connected. */
+    private boolean isSessionConnected(String sessionId) {
+        if (sessionId == null || sessionId.isEmpty()) return false;
+        for (WsContext c : clients) {
+            if (sessionId.equals(c.sessionId())) return true;
+        }
+        return false;
     }
 
     // ── Setup-wizard progress streaming ─────────────────
@@ -721,6 +748,15 @@ public class WebServer {
         broadcast(msg);
     }
 
+    /** Broadcast a {@code {type:"command", action, param}} message to every client. */
+    private void broadcastCommand(String action, String param) {
+        JsonObject cmdMsg = new JsonObject();
+        cmdMsg.addProperty("type", "command");
+        cmdMsg.addProperty("action", action);
+        if (param != null) cmdMsg.addProperty("param", param);
+        broadcast(cmdMsg);
+    }
+
     private void broadcastDeviceList() {
         JsonObject msg = new JsonObject();
         msg.addProperty("type", "device_list");
@@ -733,10 +769,19 @@ public class WebServer {
     // ── Chat Handler ────────────────────────────────────
 
     private void handleChat(String text) {
-        handleChat(text, true, "AUTO", null, null, null, "groq");
+        handleChat(text, true, "AUTO", null, null, null, "groq", null);
     }
 
     private void handleChat(String text, boolean playOnServer, String modelOverride, String imageBase64, String fileName, String fileType, String engine) {
+        handleChat(text, playOnServer, modelOverride, imageBase64, fileName, fileType, engine, null);
+    }
+
+    /**
+     * @param requesterSessionId WS session id of the device that issued this turn
+     *        (null for voice/internal turns). Used to target a secret autofill at the
+     *        requesting device instead of broadcasting the password to every client.
+     */
+    private void handleChat(String text, boolean playOnServer, String modelOverride, String imageBase64, String fileName, String fileType, String engine, String requesterSessionId) {
         // Pick the engine. "auto" walks the configured chain (OpenClaw → Groq → Local)
         // with each hop's own reachability check. The explicit engines fall back to
         // Groq if they're unreachable, so a stale dropdown setting still gets a reply.
@@ -818,8 +863,11 @@ public class WebServer {
 
         future.thenAccept(response -> {
             List<String[]> commands = extractCommands(response);
-            String cleanResponse = CMD_PATTERN.matcher(response).replaceAll("").trim()
-                    .replaceAll("\\s{2,}", " ").trim();
+            // Strip command tags but PRESERVE newlines/indentation. The frontend renders
+            // this through marked.parse(), so the old `\\s{2,}` -> " " collapse flattened
+            // every list, fenced code block, and paragraph into one run-on line. HTML
+            // already collapses interior spaces on its own, so trimming is enough.
+            String cleanResponse = CMD_PATTERN.matcher(response).replaceAll("").trim();
 
             // Capture the assistant turn too, so retrieval can surface both sides.
             if (!cleanResponse.isEmpty()) {
@@ -1037,6 +1085,42 @@ public class WebServer {
                     continue;
                 }
 
+                // Profile mutations — persist facts the user tells the assistant about
+                // themselves. All advertised in Prompts; previously these tags silently
+                // no-opped because the live chat path had no handler (only the now-deleted
+                // DashboardView did). Mirrors the ADD_COMMITMENT handler above.
+                if ("SET_USERNAME".equals(cmd[0]) && cmd[1] != null && !cmd[1].isBlank()) {
+                    String name = cmd[1].trim();
+                    ProfileManager.getInstance().setUsername(name);
+                    broadcastCommand("SET_USERNAME", name);
+                    continue;
+                }
+                if ("SET_RESTRICTION".equals(cmd[0]) && cmd[1] != null) {
+                    boolean on = cmd[1].trim().equalsIgnoreCase("ON")
+                            || cmd[1].trim().equalsIgnoreCase("TRUE");
+                    ProfileManager.getInstance().setRestrictionMode(on);
+                    broadcastCommand("SET_RESTRICTION", on ? "ON" : "OFF");
+                    continue;
+                }
+                if (cmd[1] != null && !cmd[1].isBlank()) {
+                    ProfileManager pm = ProfileManager.getInstance();
+                    String pv = cmd[1].trim();
+                    boolean profileHandled = true;
+                    switch (cmd[0]) {
+                        case "ADD_HABIT":      pm.addHabit(pv);      break;
+                        case "ADD_PREFERENCE": pm.addPreference(pv); break;
+                        case "ADD_DISLIKE":    pm.addDislike(pv);    break;
+                        case "ADD_GOAL":       pm.addGoal(pv);       break;
+                        case "ADD_NICKNAME":   pm.addNickname(pv);   break;
+                        case "ADD_NOTE":       pm.addNote(pv);       break;
+                        default:               profileHandled = false;
+                    }
+                    if (profileHandled) {
+                        broadcastCommand(cmd[0], pv);
+                        continue;
+                    }
+                }
+
                 // Handle USE_CREDENTIAL server-side — send the password to the
                 // requester's tab as an autofill_request. The AI never sees it.
                 if ("USE_CREDENTIAL".equals(cmd[0]) && cmd[1] != null) {
@@ -1053,14 +1137,20 @@ public class WebServer {
                         cmdMsg.addProperty("success", true);
                         broadcast(cmdMsg);
                         // Separately send the actual auto-fill payload (with the password).
-                        // Broadcast so whichever logged-in device is in front of the user picks it up.
                         JsonObject autofill = new JsonObject();
                         autofill.addProperty("type", "autofill_request");
                         autofill.addProperty("name", snap.get("name").getAsString());
                         autofill.addProperty("url", snap.get("url").getAsString());
                         autofill.addProperty("username", snap.get("username").getAsString());
                         autofill.addProperty("password", snap.get("password").getAsString());
-                        broadcast(autofill);
+                        // SECURITY: the password is a secret — deliver it only to the device that
+                        // asked, never to every logged-in tab/phone. Fall back to a broadcast only
+                        // for voice/internal turns that have no originating browser session.
+                        if (isSessionConnected(requesterSessionId)) {
+                            sendToSession(requesterSessionId, autofill);
+                        } else {
+                            broadcast(autofill);
+                        }
                     }
                     continue;
                 }
@@ -1181,7 +1271,7 @@ public class WebServer {
                         m.addProperty("action", "OPEN_URL");
                         m.addProperty("url", url);
                         m.addProperty("fromDevice", "master");
-                        forwardToSession(targetId, m);
+                        sendToSession(targetId, m);
                     }
                     continue;
                 }
@@ -1249,8 +1339,28 @@ public class WebServer {
                 broadcast(cmdMsg);
             }
 
-            // Mark response as active
-            responseActive = true;
+            // Command-only replies (e.g. just [CMD:SWITCH_TASKS]) strip to empty —
+            // don't synthesize empty TTS or stream a blank word. The server-side
+            // command side effects already ran above, so just close the turn.
+            if (cleanResponse.isBlank()) {
+                JsonObject done = new JsonObject();
+                done.addProperty("type", "chat_done");
+                broadcast(done);
+                if (shouldContinue && listener != null) {
+                    if (playOnServer) {
+                        listener.startListening();
+                    } else {
+                        JsonObject rec = new JsonObject();
+                        rec.addProperty("type", "web_record");
+                        broadcast(rec);
+                    }
+                }
+                return;
+            }
+
+            // Per-turn response control — this turn owns its active flag + threads.
+            Turn turn = new Turn();
+            currentTurn = turn;
 
             // Generate TTS audio
             TextToSpeech tts = new TextToSpeech();
@@ -1274,11 +1384,11 @@ public class WebServer {
                     wordMsg.addProperty("word", word);
                     broadcast(wordMsg);
                     
-                    if (responseActive) {
+                    if (turn.active) {
                         try {
                             Thread.sleep(delay);
                         } catch (InterruptedException e) {
-                            responseActive = false; // flush remainder instantly
+                            turn.active = false; // flush remainder instantly
                         }
                     }
                 }
@@ -1287,7 +1397,7 @@ public class WebServer {
                 broadcast(done);
             });
             streamThread.setDaemon(true);
-            activeStreamThread = streamThread;
+            turn.streamThread = streamThread;
             streamThread.start();
 
             // Play audio simultaneously
@@ -1327,8 +1437,8 @@ public class WebServer {
                     } catch (InterruptedException ignored) {
                     }
 
-                    boolean wasStopped = !responseActive;
-                    responseActive = false;
+                    boolean wasStopped = !turn.active;
+                    turn.active = false;
 
                     if (shouldContinue && !wasStopped && listener != null) {
                         try {
@@ -1345,9 +1455,15 @@ public class WebServer {
                             broadcast(recMsg);
                         }
                     }
+
+                    // Temp WAV is fully consumed now (bytes already broadcast + any
+                    // server playback done). Delete it so an always-on server doesn't
+                    // fill the temp dir — deleteOnExit alone only fires at JVM shutdown.
+                    try { java.nio.file.Files.deleteIfExists(audioResult.file.toPath()); }
+                    catch (Exception ignored) {}
                 });
                 audioThread.setDaemon(true);
-                activeAudioThread = audioThread;
+                turn.audioThread = audioThread;
                 audioThread.start();
             } else {
                 // No audio — wait for stream to finish, then continue
@@ -1356,8 +1472,9 @@ public class WebServer {
                         streamThread.join(30000);
                     } catch (InterruptedException ignored) {
                     }
-                    responseActive = false;
-                    if (shouldContinue && listener != null) {
+                    boolean wasStopped = !turn.active;
+                    turn.active = false;
+                    if (shouldContinue && !wasStopped && listener != null) {
                         try {
                             Thread.sleep(1000);
                         } catch (InterruptedException ignored) {
@@ -1372,11 +1489,15 @@ public class WebServer {
     }
 
     private void stopResponse() {
-        responseActive = false;
+        Turn t = currentTurn;
+        if (t != null) {
+            t.active = false;
+            Thread st = t.streamThread;
+            if (st != null) st.interrupt();
+            Thread at = t.audioThread;
+            if (at != null) at.interrupt(); // also stop the audio/continue thread
+        }
         TextToSpeech.stopPlayback();
-        Thread st = activeStreamThread;
-        if (st != null)
-            st.interrupt();
         if (listener != null) {
             listener.cancelTranscription();
             listener.setTtsSpeaking(false); // ensure TTS flag is cleared
@@ -1937,7 +2058,11 @@ public class WebServer {
         // List events (local fallback if unauthenticated)
         app.get("/api/calendar/events", ctx -> {
             String daysParam = ctx.queryParam("days");
-            int days = (daysParam != null) ? Integer.parseInt(daysParam) : 30;
+            int days = 30;
+            if (daysParam != null) {
+                try { days = Integer.parseInt(daysParam.trim()); }
+                catch (NumberFormatException ignored) { /* keep default 30 on bad input */ }
+            }
 
             if (googleCalendar.isAuthenticated()) {
                 try {

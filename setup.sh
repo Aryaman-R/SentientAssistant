@@ -112,13 +112,9 @@ prompt_key "SPOTIFY_CLIENT_SECRET" \
     "Spotify Client Secret — enables music integration" \
     "https://developer.spotify.com/dashboard"
 
-prompt_key "GEMINI_API_KEY" \
-    "Google Gemini API Key — used for vision/camera features" \
-    "https://aistudio.google.com/app/apikey"
-
-prompt_key "OPENAI_API_KEY" \
-    "OpenAI API Key — optional alternative AI backend" \
-    "https://platform.openai.com/api-keys"
+# (Image analysis runs through Groq's vision model — no separate OpenAI/Gemini
+#  key needed. To use OpenAI/Google as your OpenClaw provider, paste that key in
+#  Settings → OpenClaw, which stores it in openclaw.json5, not .env.)
 
 # Optional: Vosk model path
 echo ""
@@ -183,8 +179,8 @@ echo ""
 success "Setup complete!"
 echo ""
 echo -e "${CYAN}To start the assistant:${NC}"
-echo "  cd piassistant"
-echo "  mvn javafx:run"
+echo "  cd piassistant && mvn -DskipTests package"
+echo "  java -jar target/sentient-assistant-1.0-SNAPSHOT.jar"
 echo ""
 echo -e "${CYAN}Web interface (after starting):${NC}"
 echo "  http://localhost:7070"

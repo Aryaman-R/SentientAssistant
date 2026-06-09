@@ -123,9 +123,7 @@ also edit `.env` by hand.
 
 | Key | Purpose |
 |---|---|
-| `GROQ_API_KEY` | Built-in Groq path. Used for chat if OpenClaw isn't configured. |
-| `OPENAI_API_KEY` | Vision/transcription fallback (optional). |
-| `GEMINI_API_KEY` | Camera vision analysis (optional). |
+| `GROQ_API_KEY` | Built-in Groq path. Used for chat if OpenClaw isn't configured. Also powers image analysis (drop an image into chat) via Groq's vision model. |
 | `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` | Spotify OAuth. Create app at `developer.spotify.com/dashboard`; redirect URI `http://localhost:7070/api/spotify/callback`. |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Tasks + Calendar OAuth. Google Cloud Console → enable Tasks + Calendar APIs → redirect URI `http://localhost:7070/api/tasks/google/callback`. |
 | `VOSK_MODEL_PATH` | Path to Vosk model directory (default: `vosk-model-small-en-us-0.15`). The wizard's voice step downloads this automatically. |
@@ -177,7 +175,7 @@ piassistant/
 │  │  ├─ AutomationService.java ── webhook-based automations
 │  │  ├─ Listener.java          ── Vosk wake-word + transcription
 │  │  ├─ TextToSpeech.java      ── Piper / Chorus ONNX TTS
-│  │  └─ CameraService.java
+│  │  └─ Prompts.java           ── shared chat persona + [CMD:] catalogue (all engines)
 │  └─ util/
 │     ├─ ProfileManager.java    ── user_profile.json singleton
 │     └─ EnvLoader.java
@@ -223,7 +221,9 @@ mvn -DskipTests compile      # quick compile-only verification
 node --check src/main/resources/web/app.js   # JS syntax check
 ```
 
-Frontend hot-reload isn't wired — the static files are bundled into the jar at build time, so an `app.js` change requires a `mvn package` to ship. (Running with `mvn javafx:run` instead serves from `src/main/resources/web/` directly during development.)
+`mvn package` also runs all self-tests (via `SelfTestRunner`) and fails the build on any failure; add `-DskipTests` for a quick compile-only jar.
+
+Frontend hot-reload isn't wired — the static files are bundled into the jar at build time, so an `app.js` / `index.html` / `styles.css` change requires a `mvn package` to ship.
 
 ## Further reading
 

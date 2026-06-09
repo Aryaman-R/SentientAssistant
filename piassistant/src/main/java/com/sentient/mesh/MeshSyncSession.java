@@ -54,6 +54,7 @@ public final class MeshSyncSession {
     private byte[] myNonce;        // remembered between rounds
     private byte[] remoteNonce;
     private boolean openedPairingFlow = false;
+    private String pendingPhrase;  // phrase peeked in pair_hello, consumed on verified pair_complete
     private boolean registeredWithBroadcaster = false;
 
     public MeshSyncSession(MeshService mesh, Consumer<JsonObject> sender) {
@@ -155,11 +156,15 @@ public final class MeshSyncSession {
             return;
         }
 
-        byte[] key = mesh.registry().redeemPhrase(phrase);
+        // Peek (do NOT consume) — the phrase is only burned in handlePairComplete
+        // once the joiner proves knowledge of it, so a failed or spoofed hello can't
+        // waste the one-shot phrase for the legitimate joiner.
+        byte[] key = mesh.registry().peekPhrase(phrase);
         if (key == null) {
             sendError("no_phrase", "no matching pending pairing phrase (expired or never generated)");
             return;
         }
+        this.pendingPhrase = phrase;
 
         // Looks good — emit our challenge. Stash state for pair_complete.
         this.remoteMasterId = joinerMasterId;
@@ -200,7 +205,9 @@ public final class MeshSyncSession {
             return;
         }
 
-        // Mutual proof done. Persist the peer.
+        // Mutual proof done. NOW (and only now) burn the one-shot phrase, then
+        // persist the peer.
+        mesh.registry().consumePhrase(pendingPhrase);
         mesh.registry().upsert(remoteMasterId, "", sessionKey);
 
         JsonObject paired = new JsonObject();
@@ -357,10 +364,19 @@ public final class MeshSyncSession {
         return missing;
     }
 
+    /**
+     * Single outbound funnel. Synchronized because sends originate from two
+     * threads — the WS message-handler and the gossip op-listener (sendOps) —
+     * and overlapping writes on one Jetty session throw "Send pending".
+     */
     private void send(JsonObject obj) {
-        try { sender.accept(obj); }
-        catch (Exception e) { System.err.println("[MeshSyncSession] send failed: " + e.getMessage()); }
+        synchronized (sendLock) {
+            try { sender.accept(obj); }
+            catch (Exception e) { System.err.println("[MeshSyncSession] send failed: " + e.getMessage()); }
+        }
     }
+
+    private final Object sendLock = new Object();
 
     private void sendError(String code, String text) {
         JsonObject err = new JsonObject();

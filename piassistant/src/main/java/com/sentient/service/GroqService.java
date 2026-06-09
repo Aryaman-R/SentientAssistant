@@ -118,9 +118,6 @@ public class GroqService {
                 routeDecision = getRoute(finalPrompt);
             }
 
-            String taskSummary = ProfileManager.getInstance().getAllTasks().stream()
-                    .map(t -> t.title + (t.dueDate.isEmpty() ? "" : " (due: " + t.dueDate + ")"))
-                    .reduce((a, b) -> a + ", " + b).orElse("none");
             if (routeDecision.equals("VISION")) {
                 System.out.println("--> Router selected: VISION MODEL (meta-llama/llama-4-scout-17b-16e-instruct)");
                 String systemPrompt = "You are a helpful AI assistant analyzing an image provided by the user. State clearly what you see and answer their question concisely.";
@@ -141,112 +138,7 @@ public class GroqService {
                 return callGroqApi(THINK_MODEL, finalPrompt, null, null, systemPrompt);
             } else {
                 System.out.println("--> Router selected: THE CONVERSATIONALIST (Llama 3.3 70B)");
-                String systemPrompt = "You are a warm, friendly personal assistant for " +
-                        ProfileManager.getInstance().getUserProfile().username + ". " +
-                        "You genuinely care about the user and enjoy chatting with them. " +
-                        "Give thoughtful, fleshed-out responses — not just one-liners. " +
-                        "Explain things clearly, share interesting details, and ask follow-up questions to keep the conversation going. "
-                        +
-                        "But don't overshare or provide unnecessary details about the user to the user, and don't go off topic. Don't say anything uncessary for the situation "
-                        +
-                        "Be encouraging, supportive, and conversational — like a close friend who also happens to be really knowledgeable. "
-                        +
-                        "Use a natural speaking tone since your responses will be read aloud by TTS." +
-                        "\n\nUser habits: "
-                        + String.join(", ", ProfileManager.getInstance().getUserProfile().habits) + ". " +
-                        "User preferences/likes: "
-                        + String.join(", ", ProfileManager.getInstance().getUserProfile().preferences) + ". " +
-                        "User dislikes: "
-                        + String.join(", ", ProfileManager.getInstance().getUserProfile().dislikes) + ". " +
-                        "User goals: "
-                        + String.join(", ", ProfileManager.getInstance().getUserProfile().goals) + ". " +
-                        "User nicknames: "
-                        + String.join(", ", ProfileManager.getInstance().getUserProfile().nicknames) + ". " +
-                        "Notes about user: "
-                        + String.join(", ", ProfileManager.getInstance().getUserProfile().notes) + ". " +
-                        "\n\nYou can embed command tags in your response when the user's intent matches. " +
-                        "Always include a natural language response alongside any commands.\n" +
-                        "Available commands:\n" +
-                        "- [CMD:SWITCH_STUDY] — Switch to Study screen\n" +
-                        "- [CMD:SWITCH_HOME] — Switch to Home screen\n" +
-                        "- [CMD:SWITCH_SLEEP] — Switch to Sleep screen\n" +
-                        "- [CMD:SWITCH_TASKS] — Switch to Tasks screen\n" +
-                        "- [CMD:SWITCH_MEMORY] — Switch to Memory screen\n" +
-                        "- [CMD:SET_TIMER:N] — Set focus timer to N minutes\n" +
-                        "- [CMD:START_TIMER] / [CMD:PAUSE_TIMER] / [CMD:CANCEL_TIMER] — Timer controls\n" +
-                        "- [CMD:SET_USERNAME:name] — Change display name\n" +
-                        "- [CMD:SET_RESTRICTION:ON] or [CMD:SET_RESTRICTION:OFF] — Toggle restriction mode\n" +
-                        "— Tasks (structured with title, description, date):\n" +
-                        "- [CMD:ADD_TASK:title|description|YYYY-MM-DD] — Add a task (e.g. [CMD:ADD_TASK:Finish homework|Complete chapter 5 exercises|2026-02-25])\n"
-                        +
-                        "- [CMD:REMOVE_TASK:title] — Remove/complete a task (e.g. [CMD:REMOVE_TASK:Finish homework])\n"
-                        +
-                        "— Commitments:\n" +
-                        "- [CMD:ADD_COMMITMENT:description] — Add a commitment (e.g. [CMD:ADD_COMMITMENT:Gym at 6pm])\n"
-                        +
-                        "- [CMD:REMOVE_COMMITMENT:description] — Remove a commitment\n" +
-                        "— Memory:\n" +
-                        "- [CMD:FORGET:topic] — Drop every stored memory whose content mentions the given topic. " +
-                        "Use this only when the user explicitly asks to forget something (e.g. 'forget what I said about X').\n" +
-                        "— Calendar:\n" +
-                        "- [CMD:SWITCH_CALENDAR] — Switch to Calendar screen\n" +
-                        "- [CMD:ADD_EVENT:title|description|YYYY-MM-DDTHH:MM|YYYY-MM-DDTHH:MM] — Add a calendar event with start and end times (e.g. [CMD:ADD_EVENT:Team Meeting|Weekly standup|2026-03-25T10:00|2026-03-25T11:00])\n"
-                        +
-                        "— Spotify / Music:\n" +
-                        "- [CMD:CREATE_PLAYLIST:name] — Create a new Spotify playlist with the given name (e.g. [CMD:CREATE_PLAYLIST:Chill Vibes])\n"
-                        +
-                        "- [CMD:SWITCH_SPOTIFY] — Switch to Music/Spotify screen\n" +
-                        "— Automation:\n" +
-                        "- [CMD:AUTOMATE:name] — Trigger a configured automation (e.g. [CMD:AUTOMATE:lights_on])\n" +
-                        "— Alarms:\n" +
-                        "- [CMD:SET_ALARM:HH:mm] — Set an alarm (e.g. [CMD:SET_ALARM:07:30])\n" +
-                        "- [CMD:DELETE_ALARM:HH:mm] — Delete an alarm\n" +
-                        "— Credentials (vault):\n" +
-                        "- [CMD:USE_CREDENTIAL:name] — Open the saved service login for `name` and auto-fill it on the user's current device. " +
-                        "You NEVER see the password — it's pulled from the vault and handed to the browser directly. " +
-                        "Only use this when the user explicitly asks to sign in / open a saved login. " +
-                        (CredentialVault.current() == null || CredentialVault.current().credentialNames().isEmpty()
-                                ? "(No credentials saved yet.)\n"
-                                : ("Saved credential names: " + String.join(", ", CredentialVault.current().credentialNames()) + ".\n")) +
-                        (CredentialVault.current() == null || CredentialVault.current().envVarNames().isEmpty()
-                                ? ""
-                                : ("Available env-var names (values stay on the master, never disclose them): "
-                                        + String.join(", ", CredentialVault.current().envVarNames()) + ".\n")) +
-                        "— Devices / remote control (only use when the user explicitly asks to act on a specific device):\n" +
-                        "- [CMD:VIEW_DEVICE:DeviceName] — capture a screenshot from a connected device and analyze it visually. Use the names visible in the device registry.\n" +
-                        "- [CMD:REMOTE_OPEN:DeviceName|https://url] — open a URL in the browser tab on the named device.\n" +
-                        "- [CMD:TYPE_TEXT:DeviceName|text to type] — type text into the focused app on the named device (requires the native helper).\n" +
-                        "- [CMD:LAUNCH_APP:DeviceName|com.example.bundle] — launch a macOS app by bundle id (helper only).\n" +
-                        "- [CMD:KEY_COMBO:DeviceName|cmd+space] — send a key combination on the named device (helper only).\n" +
-                        "- [CMD:CLICK_AT:DeviceName|x,y] — click at screen coordinates on the named device (helper only).\n" +
-                        "— Agents (long-running background work):\n" +
-                        "- [CMD:SWITCH_AGENTS] — Switch to the Agents screen\n" +
-                        "- [CMD:SPAWN_AGENT:goal description] — Launch a background agent that plans and works toward the goal on its own (research, drafting, comparisons, multi-step writing). " +
-                        "Use ONLY when the user asks for substantial work that takes a while (e.g. 'research the best heat pump and have a comparison ready', 'draft three op-eds and pick the best'). " +
-                        "Reply with a short confirmation that you've started it; the work continues in the background and shows up in the Agents panel.\n" +
-                        "— Conversation:\n" +
-                        "- [CMD:CONTINUE_CONVERSATION] — Include this when you believe the user wants to keep talking "
-                        +
-                        "(e.g. you asked a follow-up question, or the conversation naturally continues). " +
-                        "This will automatically turn on the microphone to capture the user's next voice input.\n" +
-                        "\nCurrent user tasks: " + taskSummary + ".\n" +
-                        "Current user commitments: "
-                        + String.join(", ", ProfileManager.getInstance().getUserProfile().commitments) + ".\n" +
-                        "Current user alarms: "
-                        + String.join(", ", ProfileManager.getInstance().getUserProfile().alarms) + ".\n" +
-                        "\nExamples:\n" +
-                        "User: 'Add a task to finish homework by Friday' → text + [CMD:ADD_TASK:Finish homework|Complete the assigned work|2026-02-28]\n"
-                        +
-                        "User: 'What tasks do I have?' → text listing tasks + [CMD:SWITCH_TASKS] [CMD:CONTINUE_CONVERSATION]\n"
-                        +
-                        "User: 'Start a 45 minute study session' → text + [CMD:SWITCH_STUDY] [CMD:SET_TIMER:45] [CMD:START_TIMER]\n"
-                        +
-                        "User: 'Create a playlist called Chill Vibes' → text + [CMD:CREATE_PLAYLIST:Chill Vibes] [CMD:SWITCH_SPOTIFY]\n"
-                        +
-                        "User: 'Make me a workout playlist' → text + [CMD:CREATE_PLAYLIST:Workout Mix] [CMD:SWITCH_SPOTIFY]\n"
-                        +
-                        "User: 'How are you doing?' → friendly text + [CMD:CONTINUE_CONVERSATION]\n" +
-                        "Only use commands when the user's intent clearly matches. For normal conversation, include CONTINUE_CONVERSATION if you think the user wants to keep chatting.";
+                String systemPrompt = Prompts.chatSystemPrompt();
 
                 systemPrompt = appendMemory(systemPrompt, memoryBlock);
                 String response = callGroqApi(CHAT_MODEL, finalPrompt, null, conversationHistory, systemPrompt);

@@ -27,9 +27,11 @@ public class AuthService {
 
     private static final Path CONFIG = Paths.get(System.getProperty("user.home"), ".sentient_auth.json");
     private static final SecureRandom RNG = new SecureRandom();
+    private static final int PBKDF2_ITERATIONS = 120_000;
 
-    private volatile String passwordHash = ""; // sha256-hex
+    private volatile String passwordHash = ""; // hex digest under {@link #algo}
     private volatile String salt = "";          // hex
+    private volatile String algo = "sha256";    // "pbkdf2" for new passwords; "sha256" = legacy, migrated on login
     private final Set<String> tokens = ConcurrentHashMap.newKeySet();
 
     public AuthService() {
@@ -43,7 +45,24 @@ public class AuthService {
     public boolean checkPassword(String password) {
         if (!isPasswordSet()) return true; // no gate
         if (password == null || password.isEmpty()) return false;
-        return constantTimeEquals(hashPassword(password, salt), passwordHash);
+        boolean ok = constantTimeEquals(hashWith(algo, password, salt), passwordHash);
+        if (ok && "sha256".equals(algo)) {
+            // Transparently upgrade a legacy single-round SHA-256 hash to PBKDF2 on
+            // the next successful login (keep tokens — the device just authenticated).
+            upgradeToPbkdf2(password);
+        }
+        return ok;
+    }
+
+    private synchronized void upgradeToPbkdf2(String password) {
+        if (!"sha256".equals(algo)) return; // another thread already upgraded
+        byte[] s = new byte[16];
+        RNG.nextBytes(s);
+        salt = HexFormat.of().formatHex(s);
+        passwordHash = hashWith("pbkdf2", password, salt);
+        algo = "pbkdf2";
+        persist();
+        System.out.println("[Auth] Upgraded stored password hash to PBKDF2.");
     }
 
     /**
@@ -61,7 +80,8 @@ public class AuthService {
         byte[] s = new byte[16];
         RNG.nextBytes(s);
         salt = HexFormat.of().formatHex(s);
-        passwordHash = hashPassword(newPassword, salt);
+        algo = "pbkdf2";
+        passwordHash = hashWith("pbkdf2", newPassword, salt);
         // Revoke existing tokens — devices must re-login with the new password.
         tokens.clear();
         persist();
@@ -110,6 +130,8 @@ public class AuthService {
             JsonObject o = JsonParser.parseString(raw).getAsJsonObject();
             if (o.has("passwordHash")) passwordHash = o.get("passwordHash").getAsString();
             if (o.has("salt")) salt = o.get("salt").getAsString();
+            // Files written before the PBKDF2 upgrade have no "algo" → legacy SHA-256.
+            algo = o.has("algo") ? o.get("algo").getAsString() : "sha256";
             if (o.has("tokens") && o.get("tokens").isJsonArray()) {
                 JsonArray arr = o.getAsJsonArray("tokens");
                 for (JsonElement el : arr) tokens.add(el.getAsString());
@@ -124,6 +146,7 @@ public class AuthService {
             JsonObject o = new JsonObject();
             o.addProperty("passwordHash", passwordHash);
             o.addProperty("salt", salt);
+            o.addProperty("algo", algo);
             JsonArray arr = new JsonArray();
             for (String t : tokens) arr.add(t);
             o.add("tokens", arr);
@@ -135,7 +158,26 @@ public class AuthService {
         }
     }
 
-    private static String hashPassword(String password, String saltHex) {
+    private static String hashWith(String algo, String password, String saltHex) {
+        return "pbkdf2".equals(algo) ? pbkdf2(password, saltHex) : sha256(password, saltHex);
+    }
+
+    /** Memory-/CPU-hard PBKDF2-HMAC-SHA256 — the current scheme for new passwords. */
+    private static String pbkdf2(String password, String saltHex) {
+        try {
+            byte[] saltBytes = HexFormat.of().parseHex(saltHex);
+            javax.crypto.spec.PBEKeySpec spec = new javax.crypto.spec.PBEKeySpec(
+                    password.toCharArray(), saltBytes, PBKDF2_ITERATIONS, 256);
+            javax.crypto.SecretKeyFactory skf =
+                    javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256");
+            return HexFormat.of().formatHex(skf.generateSecret(spec).getEncoded());
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    /** Legacy single-round SHA-256 — kept only to verify + migrate old auth files. */
+    private static String sha256(String password, String saltHex) {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             md.update(saltHex.getBytes(StandardCharsets.UTF_8));

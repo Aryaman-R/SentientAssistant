@@ -325,49 +325,13 @@ public class LocalLlmService {
      * behavior is identical no matter which engine answered. Mirrors
      * {@link OpenClawService} — when that file changes, this one should too.
      */
+    /** Delegates to the shared {@link Prompts}; adds an offline-privacy note + memory block. */
     private String buildSystemPrompt(String memoryBlock) {
-        ProfileManager.UserProfile p = ProfileManager.getInstance().getUserProfile();
-        String taskSummary = ProfileManager.getInstance().getAllTasks().stream()
-                .map(t -> t.title + (t.dueDate.isEmpty() ? "" : " (due: " + t.dueDate + ")"))
-                .reduce((a, b) -> a + ", " + b).orElse("none");
-
-        StringBuilder sb = new StringBuilder();
-        sb.append("You are a warm, friendly personal assistant for ").append(p.username).append(". ");
-        sb.append("You are running entirely on the user's own hardware right now — no data is leaving the device for this turn. ");
-        sb.append("Give thoughtful, fleshed-out responses. ");
-        sb.append("Use a natural speaking tone since your responses will be read aloud by TTS.");
-        sb.append("\n\nUser habits: ").append(String.join(", ", p.habits)).append(". ");
-        sb.append("User preferences/likes: ").append(String.join(", ", p.preferences)).append(". ");
-        sb.append("User dislikes: ").append(String.join(", ", p.dislikes)).append(". ");
-        sb.append("User goals: ").append(String.join(", ", p.goals)).append(". ");
+        String sys = Prompts.chatSystemPrompt(
+                "You are running entirely on the user's own hardware right now — no data is leaving the device for this turn.");
         if (memoryBlock != null && !memoryBlock.isBlank()) {
-            sb.append("\n\n").append(memoryBlock);
+            sys = sys + "\n\n" + memoryBlock;
         }
-        sb.append("\n\nYou can embed command tags in your response when the user's intent matches. ");
-        sb.append("Always include a natural language response alongside any commands.\n");
-        sb.append("Available commands:\n");
-        sb.append("- [CMD:SWITCH_STUDY] / [CMD:SWITCH_HOME] / [CMD:SWITCH_SLEEP] / [CMD:SWITCH_TASKS] / [CMD:SWITCH_CALENDAR] / [CMD:SWITCH_SPOTIFY] / [CMD:SWITCH_MEMORY] — switch screens\n");
-        sb.append("- [CMD:SET_TIMER:N] / [CMD:START_TIMER] / [CMD:PAUSE_TIMER] / [CMD:CANCEL_TIMER] — timer controls\n");
-        sb.append("- [CMD:ADD_TASK:title|description|YYYY-MM-DD] / [CMD:REMOVE_TASK:title] — tasks\n");
-        sb.append("- [CMD:ADD_COMMITMENT:text] / [CMD:REMOVE_COMMITMENT:text] — commitments\n");
-        sb.append("- [CMD:ADD_EVENT:title|description|start|end] — calendar events\n");
-        sb.append("- [CMD:CREATE_PLAYLIST:name] — Spotify playlist\n");
-        sb.append("- [CMD:AUTOMATE:name] — fire a configured webhook\n");
-        sb.append("- [CMD:SET_ALARM:HH:mm] / [CMD:DELETE_ALARM:HH:mm] — alarms\n");
-        sb.append("- [CMD:FORGET:topic] — drop matching memories from the episodic store\n");
-        sb.append("- [CMD:USE_CREDENTIAL:name] — open a saved service login + auto-fill on the user's device. ");
-        sb.append("You NEVER see the password.\n");
-        if (CredentialVault.current() != null && !CredentialVault.current().credentialNames().isEmpty()) {
-            sb.append("Saved credentials: ").append(String.join(", ", CredentialVault.current().credentialNames())).append(".\n");
-        }
-        sb.append("- [CMD:SWITCH_AGENTS] — switch to the Agents screen\n");
-        sb.append("- [CMD:SPAWN_AGENT:goal description] — launch a background agent that plans and works toward the goal on its own ");
-        sb.append("(research, drafting, comparisons, multi-step writing). Use ONLY for substantial work that takes a while. ");
-        sb.append("Reply with a short confirmation; the work continues in the background.\n");
-        sb.append("- [CMD:CONTINUE_CONVERSATION] — include when the user likely wants to keep talking\n");
-        sb.append("\nCurrent tasks: ").append(taskSummary).append(".\n");
-        sb.append("Current commitments: ").append(String.join(", ", p.commitments)).append(".\n");
-        sb.append("Only use commands when the user's intent clearly matches.");
-        return sb.toString();
+        return sys;
     }
 }

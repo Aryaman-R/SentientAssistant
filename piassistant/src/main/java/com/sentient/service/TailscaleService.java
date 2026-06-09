@@ -101,7 +101,7 @@ public class TailscaleService {
         }
         out.addProperty("funnelEnabled", funnelEnabled);
         if (funnelEnabled && dnsName != null) {
-            out.addProperty("funnelUrl", "https://" + dnsName + (port == 443 ? "" : ""));
+            out.addProperty("funnelUrl", "https://" + dnsName + (port == 443 ? "" : ":" + port));
         } else if (dnsName != null) {
             out.addProperty("hintUrl", "https://" + dnsName + "/");
         }

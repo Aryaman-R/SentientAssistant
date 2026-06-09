@@ -158,8 +158,8 @@ public final class FlashcardService {
                 if (c.dueDate.compareTo(w) <= 0) out.add(c);
             }
         }
-        // Sort by oldest due first.
-        out.sort((a, b) -> a.dueDate.compareTo(b.dueDate));
+        // Sort by oldest due first (null-safe: a hand-edited "dueDate": null won't NPE).
+        out.sort(java.util.Comparator.comparing(c -> c.dueDate == null ? "" : c.dueDate));
         return out;
     }
 
@@ -242,9 +242,7 @@ public final class FlashcardService {
             JsonArray arr = new JsonArray();
             for (Card c : cards.values()) arr.add(c.toJson());
             root.add("cards", arr);
-            Path parent = file.getParent();
-            if (parent != null) Files.createDirectories(parent);
-            Files.writeString(file, root.toString(), StandardCharsets.UTF_8);
+            com.sentient.util.AtomicWrite.writeString(file, root.toString());
         } catch (IOException e) {
             System.err.println("[FlashcardService] persist failed: " + e.getMessage());
         }

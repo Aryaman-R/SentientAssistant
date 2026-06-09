@@ -84,6 +84,7 @@ public class EnvLoader {
      */
     public static java.util.Set<String> allKeys() {
         load();
-        return java.util.Collections.unmodifiableSet(envVars.keySet());
+        // Return a snapshot copy, not a live view of the backing map's key set.
+        return new java.util.LinkedHashSet<>(envVars.keySet());
     }
 }

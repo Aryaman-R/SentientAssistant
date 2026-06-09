@@ -186,13 +186,22 @@ public final class PeerRegistry {
         return phrase;
     }
 
-    /** Try to claim a pending phrase. Returns the derived key, or null if no match. */
-    public byte[] redeemPhrase(String inputPhrase) {
+    /**
+     * Look up a pending phrase WITHOUT consuming it. Used during pair_hello,
+     * before the joiner has proven knowledge of the phrase — so a failed or
+     * spoofed handshake can't burn the one-shot phrase for the legitimate joiner.
+     * Returns the derived key, or null if no (live) match.
+     */
+    public byte[] peekPhrase(String inputPhrase) {
         purgeExpired();
-        String norm = PairingPhrase.normalize(inputPhrase);
-        Pending p = pending.remove(norm);
-        if (p == null || p.isExpired()) return null;
-        return p.key;
+        Pending p = pending.get(PairingPhrase.normalize(inputPhrase));
+        return (p == null || p.isExpired()) ? null : p.key;
+    }
+
+    /** Consume (remove) a pending phrase once the joiner's HMAC proof has verified. */
+    public void consumePhrase(String inputPhrase) {
+        if (inputPhrase == null) return;
+        pending.remove(PairingPhrase.normalize(inputPhrase));
     }
 
     /** Number of currently-redeemable phrases (after a purge pass). */

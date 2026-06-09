@@ -80,10 +80,11 @@ public final class MeshService {
     public JsonObject infoJson() {
         JsonObject o = new JsonObject();
         o.addProperty("masterId", masterId());
-        o.addProperty("phase", 2);
+        o.addProperty("phase", 5);
         o.addProperty("phaseNote",
-                "Phase 2: live gossip + reconnect with backoff. "
-                        + "Browser failover ships in Phase 3, mDNS in Phase 4.");
+                "Phases 1-5 shipped: CRDT sync, live gossip + reconnect with backoff, "
+                        + "browser failover, mDNS auto-discovery, and per-master "
+                        + "replication exclusion for secrets.");
         JsonArray peers = new JsonArray();
         for (PeerRegistry.Peer p : registry.sortedByMasterId()) {
             JsonObject pj = p.toPublicJson();
@@ -215,7 +216,7 @@ public final class MeshService {
     }
 
     private void bumpBackoff(String peerId) {
-        BackoffState bs = backoff.compute(peerId, (k, v) -> {
+        backoff.compute(peerId, (k, v) -> {
             if (v == null) v = new BackoffState();
             v.attempts++;
             // Exponential: 1s, 2s, 4s, 8s, 16s, 32s, 60s (cap).
@@ -225,8 +226,6 @@ public final class MeshService {
             v.nextAttemptAtMs = System.currentTimeMillis() + base + jitter;
             return v;
         });
-        // bs unused below — assignment was just for the side-effect.
-        if (bs == null) return;
     }
 
     private static final class OutboundLink {
@@ -259,15 +258,5 @@ public final class MeshService {
      */
     public void setOpListener(ReplicatedDoc.OpListener listener) {
         doc.setOpListener(listener);
-    }
-
-    /**
-     * Phase 1 stub for redeem — preserved for backward compatibility with
-     * the original test surface. Phase 2 has the real flow via
-     * {@link MeshSyncClient#pairWith}.
-     */
-    public Integer redeemPairingPhraseStub(String phrase) {
-        byte[] key = registry.redeemPhrase(phrase);
-        return key == null ? null : key.length;
     }
 }

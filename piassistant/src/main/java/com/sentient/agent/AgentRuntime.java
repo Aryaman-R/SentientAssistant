@@ -158,6 +158,9 @@ public class AgentRuntime {
     public boolean resume(String id) {
         AgentRecord r = store.load(id);
         if (r == null || r.status != Status.PAUSED) return false;
+        // Fast reject if a worker is already live; dispatch's putIfAbsent is the
+        // authoritative atomic gate against a concurrent double-resume.
+        if (cancelFlags.containsKey(id)) return false;
         r.error = "";
         // Restart the wallclock window so a long pause doesn't instantly trip the
         // time cap. The token + step caps are unchanged, so total work stays bounded.
@@ -165,8 +168,7 @@ public class AgentRuntime {
         for (Step s : r.steps) if (s.status == StepStatus.RUNNING) s.status = StepStatus.PENDING;
         r.log("info", "Resuming.");
         persistAndNotify(r);
-        dispatch(r);
-        return true;
+        return dispatch(r);
     }
 
     /**
@@ -194,6 +196,10 @@ public class AgentRuntime {
         shuttingDown = true;
         for (AtomicBoolean f : cancelFlags.values()) f.set(true);
         executor.shutdownNow();
+        // Let interrupted workers drain before we park RUNNING/PLANNING records, so a
+        // worker's last-gasp persist can't overwrite the PAUSED snapshot we write next.
+        try { executor.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS); }
+        catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
         for (AgentRecord r : store.list()) {
             if (r.status == Status.RUNNING || r.status == Status.PLANNING) {
                 r.status = Status.PAUSED;
@@ -206,8 +212,18 @@ public class AgentRuntime {
 
     // ── Worker ───────────────────────────────────────────
 
-    private void dispatch(AgentRecord r) {
-        cancelFlags.computeIfAbsent(r.id, k -> new AtomicBoolean(false)).set(false);
+    /**
+     * Admit + dispatch a worker for {@code r}. Returns false (without dispatching)
+     * if a worker is already live for this id — {@code cancelFlags.putIfAbsent} is
+     * the atomic admission gate, so two concurrent resumes/dispatches for the same
+     * id can't spawn two workers (which would double token spend and corrupt the
+     * record via last-writer-wins persistence).
+     */
+    private boolean dispatch(AgentRecord r) {
+        AtomicBoolean flag = new AtomicBoolean(false);
+        if (cancelFlags.putIfAbsent(r.id, flag) != null) {
+            return false; // a worker is already live for this id
+        }
         try {
             executor.submit(() -> {
                 try {
@@ -224,10 +240,13 @@ public class AgentRuntime {
                     deleted.remove(r.id);
                 }
             });
+            return true;
         } catch (RejectedExecutionException rej) {
+            cancelFlags.remove(r.id); // release the admission token we just took
             r.status = Status.PAUSED;
             r.error = "Runtime is shutting down — resume after restart.";
             persistAndNotify(r);
+            return false;
         }
     }
 
@@ -280,6 +299,12 @@ public class AgentRuntime {
         if (cancel.get()) { cancelOut(r); return; }
 
         // ── FINALIZE: summarise, then optionally self-review ──
+        // Budget is checked between steps, but the summary is an extra LLM call —
+        // guard it too so a run that lands right at maxTokens can't overshoot with
+        // a full summary completion.
+        String overBudget = budgetExceeded(r);
+        if (overBudget != null) { abortOut(r, "Budget reached (" + overBudget + ")."); return; }
+
         buildReportArtefact(r);
         try {
             Completion sum = llmCall(r, summarySystem(r), summaryUser(r));
