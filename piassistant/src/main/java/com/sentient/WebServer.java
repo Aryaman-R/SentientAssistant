@@ -279,6 +279,13 @@ public class WebServer {
             JsonObject body = ctx.body() == null || ctx.body().isBlank()
                     ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
             String pw = getStr(body, "password", "");
+            // Changing an existing password requires proving knowledge of the current
+            // one — a stolen/borrowed device token alone must not be able to rotate the
+            // master password and lock everyone else out.
+            if (auth.isPasswordSet() && !auth.checkPassword(getStr(body, "currentPassword", ""))) {
+                ctx.status(401).result("{\"error\":\"Current password is incorrect.\"}");
+                return;
+            }
             auth.setPassword(pw);
             JsonObject out = new JsonObject();
             out.addProperty("success", true);

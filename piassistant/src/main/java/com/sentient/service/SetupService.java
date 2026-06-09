@@ -280,6 +280,11 @@ public class SetupService {
         if (!ENV_WHITELIST.contains(key)) {
             throw new IllegalArgumentException("Key not allowed: " + key);
         }
+        // Reject CR/LF so a value can't inject an extra .env line (and thus a key
+        // outside the whitelist, e.g. "sk-real\nGROQ_API_KEY=attacker").
+        if (value != null && (value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0)) {
+            throw new IllegalArgumentException("Value must not contain newlines");
+        }
         ensureEnvFileExists();
         Map<String, String> values = readEnvFile();
         values.put(key, value == null ? "" : value);

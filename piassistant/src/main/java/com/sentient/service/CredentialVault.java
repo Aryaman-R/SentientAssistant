@@ -200,10 +200,27 @@ public class CredentialVault {
         }
         byte[] raw = new byte[32];
         RNG.nextBytes(raw);
-        Files.writeString(KEY_FILE, Base64.getEncoder().encodeToString(raw));
-        try { Files.setPosixFilePermissions(KEY_FILE, PosixFilePermissions.fromString("rw-------")); }
-        catch (Exception ignored) {}
+        secureWrite(KEY_FILE, Base64.getEncoder().encodeToString(raw));
         return new SecretKeySpec(raw, "AES");
+    }
+
+    /**
+     * Write {@code content} to {@code path} ensuring the file is mode 0600 from the
+     * instant it exists — closing the TOCTOU window where the AES key / encrypted
+     * vault was briefly world-readable between create and chmod.
+     */
+    private static void secureWrite(Path path, String content) throws java.io.IOException {
+        try {
+            if (!Files.exists(path)) {
+                Files.createFile(path, PosixFilePermissions.asFileAttribute(
+                        PosixFilePermissions.fromString("rw-------")));
+            }
+        } catch (UnsupportedOperationException nonPosix) {
+            // Non-POSIX filesystem (e.g. Windows) — best effort only.
+        }
+        Files.writeString(path, content);
+        try { Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------")); }
+        catch (Exception ignored) {}
     }
 
     private String encrypt(String plain) {
@@ -294,9 +311,7 @@ public class CredentialVault {
                 credArr.add(o);
             }
             root.add("credentials", credArr);
-            Files.writeString(VAULT_FILE, root.toString());
-            try { Files.setPosixFilePermissions(VAULT_FILE, PosixFilePermissions.fromString("rw-------")); }
-            catch (Exception ignored) {}
+            secureWrite(VAULT_FILE, root.toString());
         } catch (Exception e) {
             System.err.println("[Vault] Persist failed: " + e.getMessage());
         }
