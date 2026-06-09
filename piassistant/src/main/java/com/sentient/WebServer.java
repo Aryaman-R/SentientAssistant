@@ -186,13 +186,16 @@ public class WebServer {
         // STRETCH §7: kick the briefing scheduler.
         briefings.start();
 
-        // Open browser automatically
+        // Open browser automatically (best-effort, all three desktop OSes).
         try {
             String os = System.getProperty("os.name").toLowerCase();
+            String url = "http://localhost:" + PORT;
             if (os.contains("mac")) {
-                Runtime.getRuntime().exec(new String[] { "open", "http://localhost:" + PORT });
+                Runtime.getRuntime().exec(new String[] { "open", url });
+            } else if (os.contains("win")) {
+                Runtime.getRuntime().exec(new String[] { "rundll32", "url.dll,FileProtocolHandler", url });
             } else if (os.contains("linux")) {
-                Runtime.getRuntime().exec(new String[] { "xdg-open", "http://localhost:" + PORT });
+                Runtime.getRuntime().exec(new String[] { "xdg-open", url });
             }
         } catch (Exception ignored) {
         }
@@ -393,7 +396,7 @@ public class WebServer {
                         String fileName = msg.has("fileName") ? msg.get("fileName").getAsString() : null;
                         String fileType = msg.has("fileType") ? msg.get("fileType").getAsString() : null;
                         String engine = msg.has("engine") ? msg.get("engine").getAsString() : "groq";
-                        handleChat(text, !isWeb, modelOverride, imageBase64, fileName, fileType, engine);
+                        handleChat(text, !isWeb, modelOverride, imageBase64, fileName, fileType, engine, ctx.sessionId());
                         break;
                     case "record":
                         if (listener != null)
@@ -620,15 +623,7 @@ public class WebServer {
      * Returns null when no browser device with that name is currently connected.
      */
     private String lookupDeviceSession(String name) {
-        if (name == null) return null;
-        String want = name.trim();
-        if (want.isEmpty()) return null;
-        for (java.util.Map.Entry<String, JsonObject> e : deviceMeta.entrySet()) {
-            JsonObject m = e.getValue();
-            String n = m != null && m.has("name") ? m.get("name").getAsString() : "";
-            if (want.equalsIgnoreCase(n)) return e.getKey();
-        }
-        return null;
+        return lookupByName(deviceMeta, name);
     }
 
     /**
@@ -636,20 +631,20 @@ public class WebServer {
      * Returns null when no helper with that name is currently connected.
      */
     private String lookupHelperSession(String name) {
+        return lookupByName(helperMeta, name);
+    }
+
+    /** Shared by {@link #lookupDeviceSession}/{@link #lookupHelperSession}: case-insensitive name → session id. */
+    private static String lookupByName(java.util.Map<String, JsonObject> meta, String name) {
         if (name == null) return null;
         String want = name.trim();
         if (want.isEmpty()) return null;
-        for (java.util.Map.Entry<String, JsonObject> e : helperMeta.entrySet()) {
+        for (java.util.Map.Entry<String, JsonObject> e : meta.entrySet()) {
             JsonObject m = e.getValue();
             String n = m != null && m.has("name") ? m.get("name").getAsString() : "";
             if (want.equalsIgnoreCase(n)) return e.getKey();
         }
         return null;
-    }
-
-    /** Send a message to a single browser WS session. */
-    private void forwardToSession(String sessionId, JsonObject msg) {
-        sendToSession(sessionId, msg);
     }
 
     /** Send a message to a single native helper WS session. */
@@ -668,6 +663,15 @@ public class WebServer {
                 return;
             }
         }
+    }
+
+    /** True when a browser WS session with this id is currently connected. */
+    private boolean isSessionConnected(String sessionId) {
+        if (sessionId == null || sessionId.isEmpty()) return false;
+        for (WsContext c : clients) {
+            if (sessionId.equals(c.sessionId())) return true;
+        }
+        return false;
     }
 
     // ── Setup-wizard progress streaming ─────────────────
@@ -742,10 +746,19 @@ public class WebServer {
     // ── Chat Handler ────────────────────────────────────
 
     private void handleChat(String text) {
-        handleChat(text, true, "AUTO", null, null, null, "groq");
+        handleChat(text, true, "AUTO", null, null, null, "groq", null);
     }
 
     private void handleChat(String text, boolean playOnServer, String modelOverride, String imageBase64, String fileName, String fileType, String engine) {
+        handleChat(text, playOnServer, modelOverride, imageBase64, fileName, fileType, engine, null);
+    }
+
+    /**
+     * @param requesterSessionId WS session id of the device that issued this turn
+     *        (null for voice/internal turns). Used to target a secret autofill at the
+     *        requesting device instead of broadcasting the password to every client.
+     */
+    private void handleChat(String text, boolean playOnServer, String modelOverride, String imageBase64, String fileName, String fileType, String engine, String requesterSessionId) {
         // Pick the engine. "auto" walks the configured chain (OpenClaw → Groq → Local)
         // with each hop's own reachability check. The explicit engines fall back to
         // Groq if they're unreachable, so a stale dropdown setting still gets a reply.
@@ -827,8 +840,11 @@ public class WebServer {
 
         future.thenAccept(response -> {
             List<String[]> commands = extractCommands(response);
-            String cleanResponse = CMD_PATTERN.matcher(response).replaceAll("").trim()
-                    .replaceAll("\\s{2,}", " ").trim();
+            // Strip command tags but PRESERVE newlines/indentation. The frontend renders
+            // this through marked.parse(), so the old `\\s{2,}` -> " " collapse flattened
+            // every list, fenced code block, and paragraph into one run-on line. HTML
+            // already collapses interior spaces on its own, so trimming is enough.
+            String cleanResponse = CMD_PATTERN.matcher(response).replaceAll("").trim();
 
             // Capture the assistant turn too, so retrieval can surface both sides.
             if (!cleanResponse.isEmpty()) {
@@ -1098,14 +1114,20 @@ public class WebServer {
                         cmdMsg.addProperty("success", true);
                         broadcast(cmdMsg);
                         // Separately send the actual auto-fill payload (with the password).
-                        // Broadcast so whichever logged-in device is in front of the user picks it up.
                         JsonObject autofill = new JsonObject();
                         autofill.addProperty("type", "autofill_request");
                         autofill.addProperty("name", snap.get("name").getAsString());
                         autofill.addProperty("url", snap.get("url").getAsString());
                         autofill.addProperty("username", snap.get("username").getAsString());
                         autofill.addProperty("password", snap.get("password").getAsString());
-                        broadcast(autofill);
+                        // SECURITY: the password is a secret — deliver it only to the device that
+                        // asked, never to every logged-in tab/phone. Fall back to a broadcast only
+                        // for voice/internal turns that have no originating browser session.
+                        if (isSessionConnected(requesterSessionId)) {
+                            sendToSession(requesterSessionId, autofill);
+                        } else {
+                            broadcast(autofill);
+                        }
                     }
                     continue;
                 }
@@ -1226,7 +1248,7 @@ public class WebServer {
                         m.addProperty("action", "OPEN_URL");
                         m.addProperty("url", url);
                         m.addProperty("fromDevice", "master");
-                        forwardToSession(targetId, m);
+                        sendToSession(targetId, m);
                     }
                     continue;
                 }
@@ -1982,7 +2004,11 @@ public class WebServer {
         // List events (local fallback if unauthenticated)
         app.get("/api/calendar/events", ctx -> {
             String daysParam = ctx.queryParam("days");
-            int days = (daysParam != null) ? Integer.parseInt(daysParam) : 30;
+            int days = 30;
+            if (daysParam != null) {
+                try { days = Integer.parseInt(daysParam.trim()); }
+                catch (NumberFormatException ignored) { /* keep default 30 on bad input */ }
+            }
 
             if (googleCalendar.isAuthenticated()) {
                 try {

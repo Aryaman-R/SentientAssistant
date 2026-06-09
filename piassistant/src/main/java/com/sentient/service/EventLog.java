@@ -45,8 +45,14 @@ public final class EventLog {
             "screen_frame",     // base64 screen captures, too big
             "chat_word",        // streaming words; we capture chat_done instead
             "vault_updated",    // already covered by separate audit log
+            "autofill_request", // carries a cleartext vault password — must never persist
             "ping",
             "mesh_peers");      // pushed on connect, not user-facing
+
+    /** Field names whose values are secrets and must never reach the durable log. */
+    private static final java.util.Set<String> SENSITIVE_KEYS = java.util.Set.of(
+            "password", "secret", "token", "apiKey", "api_key",
+            "accessToken", "refreshToken", "authToken");
 
     private static final Path DEFAULT_FILE = Paths.get(
             System.getProperty("user.home"), ".sentient_events.ndjson");
@@ -68,7 +74,7 @@ public final class EventLog {
         JsonObject row = new JsonObject();
         row.addProperty("ts", System.currentTimeMillis());
         row.addProperty("type", type);
-        if (data != null) row.add("data", data);
+        if (data != null) row.add("data", redactSecrets(data));
         synchronized (lock) {
             try {
                 Path parent = file.getParent();
@@ -85,6 +91,26 @@ public final class EventLog {
                 System.err.println("[EventLog] write failed: " + ioe.getMessage());
             }
         }
+    }
+
+    /**
+     * Belt-and-suspenders: even if a future message type slips past
+     * {@link #SKIP_TYPES}, never let a secret-bearing field reach the durable
+     * log. Returns {@code data} untouched when it carries no sensitive keys.
+     */
+    private static JsonObject redactSecrets(JsonObject data) {
+        boolean needs = false;
+        for (String k : data.keySet()) {
+            if (SENSITIVE_KEYS.contains(k)) { needs = true; break; }
+        }
+        if (!needs) return data;
+        JsonObject copy = new JsonObject();
+        for (java.util.Map.Entry<String, com.google.gson.JsonElement> e : data.entrySet()) {
+            copy.add(e.getKey(), SENSITIVE_KEYS.contains(e.getKey())
+                    ? new com.google.gson.JsonPrimitive("***redacted***")
+                    : e.getValue());
+        }
+        return copy;
     }
 
     /**
