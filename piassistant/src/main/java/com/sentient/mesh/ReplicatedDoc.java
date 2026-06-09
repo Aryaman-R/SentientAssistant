@@ -39,29 +39,35 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class ReplicatedDoc {
 
     /**
-     * Phase 5 anti-replay: how far backwards (in HLC wall-ms) we tolerate
-     * a remote op from the same origin before counting it as suspicious.
-     * Real out-of-order delivery happens within seconds on LAN; a 5-min
-     * window is generous + still catches deliberate replay attacks.
+     * Path prefixes that must NEVER cross the mesh: the credential vault, auth
+     * state, OAuth tokens, and {@code .env}-style API keys stay strictly
+     * per-master (STRETCH §9). Enforced defensively in both the local mutators
+     * and {@link #applyRemote(Op)} so a buggy caller or a malicious peer can't
+     * route a secret through the op log.
      */
-    private static final long REPLAY_TOLERANCE_MS = 5L * 60 * 1000;
+    private static final String[] FORBIDDEN_PATH_PREFIXES = {
+            "vault.", "auth.", "oauth.", "env.", "apiKey.",
+            "spotifyToken.", "googleAuth.", "vaultKey.", "credentials."
+    };
+
+    /** True if {@code path} is excluded from replication (see {@link #FORBIDDEN_PATH_PREFIXES}). */
+    public static boolean isReplicationExcluded(String path) {
+        if (path == null) return true;
+        for (String p : FORBIDDEN_PATH_PREFIXES) {
+            if (path.startsWith(p)) return true;
+        }
+        return false;
+    }
+
+    private static void warnExcluded(String path) {
+        System.err.println("[ReplicatedDoc] refusing to replicate excluded path: " + path);
+    }
 
     private final String originMasterId;
     private final ReplicatedState state;
     private final HlcClock clock;
     private final OpLog log;
     private final AtomicReference<OpListener> listener = new AtomicReference<>();
-
-    /**
-     * Per-origin highest HLC wall observed. Used by {@link #applyRemote(Op)}
-     * to detect suspicious "old" deliveries — see {@link #suspiciousReplays}.
-     */
-    private final java.util.concurrent.ConcurrentMap<String, Long> highestWallByOrigin =
-            new java.util.concurrent.ConcurrentHashMap<>();
-
-    /** Total count of remote ops rejected as too-far-backwards. Diagnostics only. */
-    private final java.util.concurrent.atomic.AtomicLong suspiciousReplays =
-            new java.util.concurrent.atomic.AtomicLong();
 
     /** Hook so the mesh layer can pick up newly emitted ops for gossip. */
     @FunctionalInterface
@@ -128,6 +134,7 @@ public final class ReplicatedDoc {
     }
 
     private Op setLwwInternal(String path, JsonElement value) {
+        if (isReplicationExcluded(path)) { warnExcluded(path); return null; }
         HLC ts = clock.now();
         Op op = Op.lwwSet(ts, path, value, originMasterId);
         state.apply(op);
@@ -137,6 +144,7 @@ public final class ReplicatedDoc {
     }
 
     public Op addToSet(String path, String element) {
+        if (isReplicationExcluded(path)) { warnExcluded(path); return null; }
         HLC tag = clock.now();
         Op op = Op.orsetAdd(tag, path, element, originMasterId);
         state.apply(op);
@@ -151,6 +159,7 @@ public final class ReplicatedDoc {
      * tombstone and we'd just be writing a useless op).
      */
     public Op removeFromSet(String path, String element) {
+        if (isReplicationExcluded(path)) { warnExcluded(path); return null; }
         Set<HLC> live = state.orsetTags(path, element);
         if (live.isEmpty()) return null;
         HLC opTag = clock.now();
@@ -172,35 +181,27 @@ public final class ReplicatedDoc {
      */
     public boolean applyRemote(Op op) {
         if (op == null) return false;
-        if (log.contains(op.id)) return false;
+        if (log.contains(op.id)) return false; // idempotent: exact-replay guard (lossless)
 
-        // Phase 5 anti-replay: reject ops from a known origin whose HLC wall
-        // is more than REPLAY_TOLERANCE_MS behind the highest we've already
-        // accepted from that origin. CRDT idempotency already protects state
-        // (LWW + add-wins both ignore stale ops), but this prevents an
-        // attacker from spamming the op log with replays.
-        HLC opHlc = op.hlc();
-        String origin = op.origin == null ? "" : op.origin;
-        Long highest = highestWallByOrigin.get(origin);
-        if (highest != null && opHlc.wall < highest - REPLAY_TOLERANCE_MS) {
-            suspiciousReplays.incrementAndGet();
-            System.err.println("[ReplicatedDoc] dropping suspicious replay from " + origin
-                    + ": op wall=" + opHlc.wall + " < highest-tolerance="
-                    + (highest - REPLAY_TOLERANCE_MS));
+        // Defence in depth: never ingest a secret a peer should not have sent.
+        if (isReplicationExcluded(op.path)) {
+            System.err.println("[ReplicatedDoc] dropping remote op on excluded path: " + op.path);
             return false;
         }
-        // Track the new high-water mark.
-        highestWallByOrigin.merge(origin, opHlc.wall, Math::max);
 
+        // NO wall-clock window. The op-id dedup above is the real, lossless replay
+        // guard. LWW + add-wins OR-Set are already idempotent and stale-safe, so an
+        // out-of-order op is applied (and persisted, for convergence) but naturally
+        // loses to any newer value. Dropping it by HLC-wall age — as a previous
+        // "anti-replay" window did — permanently broke strong-eventual-consistency
+        // in a 3+ master mesh (a legitimately old op relayed via a third master
+        // would be discarded and never re-derived).
         boolean changed = state.apply(op);
         persistSilently(op);
         clock.receive(op.hlc());
         fireListener(op, false);
         return changed;
     }
-
-    /** Diagnostics: total remote ops dropped as too-far-backwards. */
-    public long suspiciousReplaysCount() { return suspiciousReplays.get(); }
 
     // ── helpers ─────────────────────────────────────────
 

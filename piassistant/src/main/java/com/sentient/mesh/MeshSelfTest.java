@@ -384,10 +384,8 @@ public final class MeshSelfTest {
         require(a.state().orsetMembers("profile.habits").size() == 3, "A has 3 habits");
         require(b.state().orsetMembers("profile.habits").size() == 3, "B has 3 habits");
         require(a.state().orsetMembers("profile.habits")
-                        .equals(b.state().orsetMembers("profile.habits")) ||
-                        b.state().orsetMembers("profile.habits")
-                                .containsAll(a.state().orsetMembers("profile.habits")),
-                "habits match on both sides");
+                        .equals(b.state().orsetMembers("profile.habits")),
+                "habits converged identically on both sides");
 
         Files.deleteIfExists(fileA);
         Files.deleteIfExists(fileB);
