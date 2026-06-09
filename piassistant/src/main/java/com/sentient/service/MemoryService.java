@@ -173,14 +173,18 @@ public class MemoryService {
         e.id = idFor(e.ts, e.content);
         e.tags = autoTag(e.content);
         // Incremental avg-doc-len update: tokenise only the new entry (+ any trimmed
-        // one), not the whole 5000-entry mirror on every chat turn.
-        totalTokens += tokenize(e.content).size();
-        mirror.add(e);
-        while (mirror.size() > MAX_INDEXED) {
-            Entry old = mirror.pollFirst();
-            if (old != null) totalTokens -= tokenize(old.content).size();
+        // one), not the whole 5000-entry mirror on every chat turn. Synchronized so
+        // concurrent remember() calls (two devices) can't lose a counter update and
+        // drift totalTokens out of sync with the mirror.
+        synchronized (writeLock) {
+            totalTokens += tokenize(e.content).size();
+            mirror.add(e);
+            while (mirror.size() > MAX_INDEXED) {
+                Entry old = mirror.pollFirst();
+                if (old != null) totalTokens -= tokenize(old.content).size();
+            }
+            refreshAvgFromTotal();
         }
-        refreshAvgFromTotal();
         try {
             appendLine(e);
         } catch (IOException ioe) {

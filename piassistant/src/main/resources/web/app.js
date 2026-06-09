@@ -1141,16 +1141,45 @@ function escapeHtml(text) {
     return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-// Render untrusted markdown (LLM replies, mesh/briefing/presence strings) safely:
-// HTML-escape FIRST so raw tags like <img onerror=...> become literal text, then run
-// marked for *markdown* syntax only, then neutralise dangerous URL schemes in any
-// links the markdown produced. No external sanitizer dependency required.
+// Render untrusted markdown (LLM replies, mesh/briefing/presence strings) safely.
+// Let marked do its own *context-aware* escaping (so code blocks stay verbatim — NOT
+// pre-escaped, which double-escapes them), then sanitize the OUTPUT HTML: drop unsafe
+// elements, on*-event-handler attributes, and javascript:/data: URLs. No external dep.
 function safeMarked(text) {
     const raw = text == null ? '' : String(text);
     if (typeof marked === 'undefined') return escapeHtml(raw);
-    let html = marked.parse(escapeHtml(raw));
-    html = html.replace(/(\s(?:href|src)\s*=\s*["']?)\s*(?:javascript|data|vbscript):/gi, '$1#blocked:');
-    return html;
+    return sanitizeHtml(marked.parse(raw));
+}
+
+const SANITIZE_BAD_TAGS = new Set([
+    'SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'LINK', 'META', 'BASE',
+    'FORM', 'INPUT', 'BUTTON', 'TEXTAREA', 'SELECT', 'SVG', 'MATH'
+]);
+
+// Minimal DOM-based sanitizer. Parsing into a <template> is inert (no scripts run,
+// no resources load), so we can walk it and strip dangerous tags/attrs before
+// re-serializing. Not a full DOMPurify, but closes the practical XSS vectors for
+// LLM/mesh-injected content while leaving normal markdown (incl. code) intact.
+function sanitizeHtml(html) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    const walk = (node) => {
+        for (const el of Array.from(node.childNodes)) {
+            if (el.nodeType !== 1) continue; // keep text/comment-free content
+            if (SANITIZE_BAD_TAGS.has(el.tagName)) { el.remove(); continue; }
+            for (const attr of Array.from(el.attributes)) {
+                const name = attr.name.toLowerCase();
+                if (name.startsWith('on')) { el.removeAttribute(attr.name); continue; }
+                if ((name === 'href' || name === 'src' || name === 'xlink:href') &&
+                    /^\s*(?:javascript|data|vbscript):/i.test(attr.value || '')) {
+                    el.removeAttribute(attr.name);
+                }
+            }
+            walk(el);
+        }
+    };
+    walk(tpl.content);
+    return tpl.innerHTML;
 }
 
 // ── Command Execution ───────────────────────────────
