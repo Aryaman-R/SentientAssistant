@@ -18,6 +18,16 @@
     window.fetch = function (input, init) {
         init = init || {};
         const headers = new Headers(init.headers || {});
+        // Route bare same-origin `/api/...` calls through the pinned master host so a
+        // remote client (Settings → Master Server) hits the master, not the page host.
+        // This covers the many legacy bare fetch('/api/...') calls that never wrapped
+        // their URL in api(). Calls already using api() are absolute (http...) and skip this.
+        if (typeof input === 'string' && /^\/api\//.test(input)) {
+            try {
+                const base = (typeof getMasterHttpBase === 'function') ? getMasterHttpBase() : '';
+                if (base) input = base + input;
+            } catch (e) { /* fall through to relative */ }
+        }
         const url = typeof input === 'string' ? input : (input && input.url) || '';
         const isApi = url.includes('/api/');
         if (isApi && !headers.has('X-Sentient-Token')) {
@@ -412,7 +422,13 @@ function connectWS() {
     };
 
     ws.onmessage = (event) => {
-        const msg = JSON.parse(event.data);
+        let msg;
+        try {
+            msg = JSON.parse(event.data);
+        } catch (e) {
+            console.warn('[WS] dropping non-JSON frame', e);
+            return;
+        }
         // Special-case the Phase 3 peer-list payload before going through
         // dedup (it's idempotent + cheap to apply twice).
         if (msg && msg.type === 'mesh_peers') {
@@ -922,8 +938,8 @@ let isRecording = false;
 function appendChat(type, sender, text, attachmentHtml = '') {
     const div = document.createElement('div');
     div.className = 'chat-msg';
-    const htmlContent = (typeof marked !== 'undefined') ? marked.parse(text) : escapeHtml(text);
-    div.innerHTML = `<span class="sender ${type}">${sender}:</span><div class="text markdown-body" style="display:inline-block; vertical-align:top; margin-top:-2px">${attachmentHtml}${htmlContent}</div>`;
+    const htmlContent = safeMarked(text);
+    div.innerHTML = `<span class="sender ${type}">${escapeHtml(sender)}:</span><div class="text markdown-body" style="display:inline-block; vertical-align:top; margin-top:-2px">${attachmentHtml}${htmlContent}</div>`;
     chatArea.appendChild(div);
     chatArea.scrollTop = chatArea.scrollHeight;
 }
@@ -943,7 +959,7 @@ function startStream() {
 function appendStreamWord(word) {
     if (!currentStreamEl) startStream();
     accumulatedStreamText += word + ' ';
-    currentStreamEl.innerHTML = (typeof marked !== 'undefined') ? marked.parse(accumulatedStreamText) : escapeHtml(accumulatedStreamText);
+    currentStreamEl.innerHTML = safeMarked(accumulatedStreamText);
     chatArea.scrollTop = chatArea.scrollHeight;
 }
 
@@ -1119,8 +1135,22 @@ function setRecordingState(listening) {
 
 function escapeHtml(text) {
     const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    div.textContent = text == null ? '' : String(text);
+    // textContent escapes < > & ; also escape quotes so the result is safe inside
+    // a double- OR single-quoted HTML attribute, not just element content.
+    return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+// Render untrusted markdown (LLM replies, mesh/briefing/presence strings) safely:
+// HTML-escape FIRST so raw tags like <img onerror=...> become literal text, then run
+// marked for *markdown* syntax only, then neutralise dangerous URL schemes in any
+// links the markdown produced. No external sanitizer dependency required.
+function safeMarked(text) {
+    const raw = text == null ? '' : String(text);
+    if (typeof marked === 'undefined') return escapeHtml(raw);
+    let html = marked.parse(escapeHtml(raw));
+    html = html.replace(/(\s(?:href|src)\s*=\s*["']?)\s*(?:javascript|data|vbscript):/gi, '$1#blocked:');
+    return html;
 }
 
 // ── Command Execution ───────────────────────────────
@@ -3213,6 +3243,24 @@ async function refreshAuthStatus() {
         setAuthBadge('error', 'SERVER UNREACHABLE');
     }
 }
+// POST a new (or empty = disable) password. The backend requires the CURRENT
+// password to change/clear an existing one, so on a 401 we prompt for it + retry once.
+// Returns the fetch Response, or {cancelled:true} if the user dismisses the prompt.
+async function postAuthPassword(newPassword) {
+    const send = (extra) => fetch(api('/api/auth/password'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(Object.assign({ password: newPassword }, extra || {}))
+    });
+    let r = await send();
+    if (r.status === 401) {
+        const cur = prompt('Enter your CURRENT password to confirm this change:');
+        if (cur == null) return { cancelled: true };
+        r = await send({ currentPassword: cur });
+    }
+    return r;
+}
+
 if (authSaveBtn) {
     authSaveBtn.addEventListener('click', async () => {
         const pw = (authPasswordInput && authPasswordInput.value || '').trim();
@@ -3224,11 +3272,8 @@ if (authSaveBtn) {
         authFeedback.className = 'setting-feedback';
         authFeedback.textContent = 'Saving…';
         try {
-            const r = await fetch(api('/api/auth/password'), {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ password: pw })
-            });
+            const r = await postAuthPassword(pw);
+            if (r && r.cancelled) { authFeedback.className = 'setting-feedback'; authFeedback.textContent = 'Cancelled.'; return; }
             const data = await r.json();
             if (!r.ok || data.error) {
                 authFeedback.className = 'setting-feedback error';
@@ -3261,11 +3306,8 @@ if (authClearBtn) {
         authFeedback.className = 'setting-feedback';
         authFeedback.textContent = 'Disabling…';
         try {
-            const r = await fetch(api('/api/auth/password'), {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ password: '' })
-            });
+            const r = await postAuthPassword('');
+            if (r && r.cancelled) { authFeedback.className = 'setting-feedback'; authFeedback.textContent = 'Cancelled.'; return; }
             if (!r.ok) {
                 authFeedback.className = 'setting-feedback error';
                 authFeedback.textContent = 'Failed to disable (HTTP ' + r.status + ')';
@@ -3438,10 +3480,10 @@ async function refreshMeshInfo() {
                         : '<span class="mesh-peer-meta" style="color:var(--text-secondary)">○ offline</span>';
                     return `
                         <div class="mesh-peer-row">
-                            <span class="mesh-peer-id" title="${p.masterId}">${abbrevId(p.masterId)}</span>
-                            <span class="mesh-peer-url">${p.url || '(no url)'}</span>
+                            <span class="mesh-peer-id" title="${escapeHtml(p.masterId)}">${escapeHtml(abbrevId(p.masterId))}</span>
+                            <span class="mesh-peer-url">${escapeHtml(p.url || '(no url)')}</span>
                             ${liveDot}
-                            <button class="timer-btn stop-btn" data-mesh-unpair="${p.masterId}"
+                            <button class="timer-btn stop-btn" data-mesh-unpair="${escapeHtml(p.masterId)}"
                                     style="margin-left:auto;padding:2px 8px;font-size:11px">UNPAIR</button>
                         </div>
                     `;
@@ -3763,10 +3805,10 @@ async function refreshBriefings() {
             return `
                 <div class="brief-row">
                     <span class="brief-enabled" data-brief-toggle="${b.id}" title="Click to ${b.enabled ? 'mute' : 'enable'}" style="cursor:pointer">${enabled}</span>
-                    <span class="brief-time">${b.time}</span>
-                    <span class="brief-days">${days || '—'}</span>
-                    <span class="brief-name">${b.name}</span>
-                    <span class="brief-template" title="${(b.template || '').replace(/"/g,'&quot;')}">${abbrevText(b.template, 50)}</span>
+                    <span class="brief-time">${escapeHtml(b.time)}</span>
+                    <span class="brief-days">${escapeHtml(days || '—')}</span>
+                    <span class="brief-name">${escapeHtml(b.name)}</span>
+                    <span class="brief-template" title="${escapeHtml(b.template || '')}">${escapeHtml(abbrevText(b.template, 50))}</span>
                     <div class="brief-actions">
                         <button class="timer-btn play-btn" data-brief-preview="${b.id}" style="padding:2px 6px;font-size:11px">PREVIEW</button>
                         <button class="timer-btn play-btn" data-brief-edit="${b.id}" style="padding:2px 6px;font-size:11px">EDIT</button>
@@ -4237,13 +4279,13 @@ async function refreshPresence() {
         }
         presenceList.innerHTML = `
             <div class="setting-hint" style="margin:8px 0;font-family:ui-monospace,Menlo,monospace;font-size:11px">
-                <strong>LLM injection:</strong> ${data.summary || '(none)'}
+                <strong>LLM injection:</strong> ${escapeHtml(data.summary || '(none)')}
             </div>
         ` + records.map(rc => `
             <div class="presence-row">
-                <span class="presence-person">${rc.person}</span>
-                <span class="presence-room">${rc.room || '(no room)'}</span>
-                <span class="presence-meta">${rc.source} · conf=${rc.confidence.toFixed(2)}</span>
+                <span class="presence-person">${escapeHtml(rc.person)}</span>
+                <span class="presence-room">${escapeHtml(rc.room || '(no room)')}</span>
+                <span class="presence-meta">${escapeHtml(rc.source)} · conf=${rc.confidence.toFixed(2)}</span>
                 <span class="presence-meta">${new Date(rc.lastSeenMs).toLocaleTimeString()}</span>
             </div>
         `).join('');
@@ -4284,10 +4326,10 @@ async function refreshMeshDiscovered() {
         }
         meshDiscoveredList.innerHTML = list.map(d => `
             <div class="mesh-peer-row">
-                <span class="mesh-peer-id" title="${d.masterId || d.name}">${abbrevId(d.masterId || d.name)}</span>
-                <span class="mesh-peer-url">${d.host}:${d.port}</span>
+                <span class="mesh-peer-id" title="${escapeHtml(d.masterId || d.name)}">${escapeHtml(abbrevId(d.masterId || d.name))}</span>
+                <span class="mesh-peer-url">${escapeHtml(d.host)}:${escapeHtml(d.port)}</span>
                 <span class="mesh-peer-meta">via mDNS</span>
-                <button class="timer-btn play-btn" data-mesh-discovered-pair="${d.host}:${d.port}"
+                <button class="timer-btn play-btn" data-mesh-discovered-pair="${escapeHtml(d.host)}:${escapeHtml(d.port)}"
                         style="margin-left:auto;padding:2px 8px;font-size:11px">PAIR…</button>
             </div>
         `).join('');
