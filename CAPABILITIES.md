@@ -24,7 +24,7 @@ The **Sentient Assistant** is a voice-first personal AI assistant that runs as a
 │  ├─ AuthService          Shared password + tokens       │
 │  ├─ CredentialVault      AES-256-GCM encrypted secrets  │
 │  ├─ ProfileManager       user_profile.json              │
-│  └─ CameraService        OpenCV for vision              │
+│  └─ Prompts              shared chat persona + [CMD:]    │
 │                                                          │
 │  Persistent State Files:                                │
 │  • user_profile.json      tasks, habits, settings       │
@@ -224,12 +224,15 @@ java -jar target/sentient-assistant-1.0-SNAPSHOT.jar
 
 ## Known Issues
 
-1. SETTINGS → Google Calendar link uses a wrong endpoint path
-2. `models.json` is orphaned — no code reads it currently
-3. JavaFX `DashboardView` is dead code; fat JAR includes unnecessary dependencies
-4. `user_profile.json` exists in both repo root and `piassistant/` directory (duplicate)
-5. Auto-browser-open is incomplete on Windows
-6. Remote Master URL has no UI field yet; non-LAN clients must configure manually
+Most of the issues this doc listed were resolved in the `chore/hardening-and-cleanup`
+pass (see `CHANGELOG.md`): the dead JavaFX `DashboardView`/`CameraService` +
+unnecessary deps were removed (jar 307 MB → 183 MB), the orphaned `models.json` /
+crash dumps were removed, Windows auto-browser-open was added, and remote clients
+now route REST through the pinned master host. `user_profile.json` is gitignored.
+
+Still open (deferred — see `CHANGELOG.md` "Next steps"): full per-session chat
+history, a shared Google token store, vendoring `marked` locally, and wiring the
+EventLog read side.
 
 ---
 

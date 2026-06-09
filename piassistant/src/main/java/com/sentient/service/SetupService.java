@@ -69,8 +69,6 @@ public class SetupService {
     static {
         ENV_WHITELIST = new LinkedHashSet<>();
         ENV_WHITELIST.add("GROQ_API_KEY");
-        ENV_WHITELIST.add("OPENAI_API_KEY");
-        ENV_WHITELIST.add("GEMINI_API_KEY");
         ENV_WHITELIST.add("SPOTIFY_CLIENT_ID");
         ENV_WHITELIST.add("SPOTIFY_CLIENT_SECRET");
         ENV_WHITELIST.add("GOOGLE_CLIENT_ID");

@@ -105,9 +105,7 @@ when their key is missing.
 
 | Key | What breaks without it |
 |---|---|
-| `GROQ_API_KEY` | Built-in Groq chat path. If you're using OpenClaw exclusively, leave blank. |
-| `OPENAI_API_KEY` | Optional vision / Whisper transcription path. |
-| `GEMINI_API_KEY` | Camera vision analysis. |
+| `GROQ_API_KEY` | Built-in Groq chat path (also powers image analysis via Groq's vision model). If you're using OpenClaw exclusively, leave blank. |
 | `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` | Spotify panel. Redirect URI: `http://127.0.0.1:7070/api/spotify/callback`. |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Tasks + Calendar panels. Redirect URI: `http://127.0.0.1:7070/api/tasks/google/callback`. Enable **Google Tasks API** *and* **Google Calendar API** on the same OAuth client. |
 | `VOSK_MODEL_PATH` | Server-side wake-word. The browser still does its own SR. |

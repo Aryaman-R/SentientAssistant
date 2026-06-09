@@ -139,7 +139,7 @@ a time (preserving comments and unknown keys), and writes the file atomically
 (write to `.env.tmp`, rename). A whitelist keeps random keys out:
 
 ```
-GROQ_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY,
+GROQ_API_KEY,
 SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET,
 GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
 VOSK_MODEL_PATH, AUTOMATION_API_KEY

@@ -161,7 +161,7 @@ All mounted in `WebServer.setupRestEndpoints`.
 - Source: Java 17, Maven
 - Main entry: `com.sentient.Launcher`
 - Build a fat jar: `mvn package` → `piassistant/target/sentient-assistant-1.0-SNAPSHOT.jar`
-- Run: `java -jar piassistant/target/sentient-assistant-1.0-SNAPSHOT.jar` (or `mvn javafx:run` — the `javafx-maven-plugin` is configured but the JavaFX deps are largely dead weight; see issues below)
+- Run: `java -jar piassistant/target/sentient-assistant-1.0-SNAPSHOT.jar`
 - Then open `http://localhost:7070`
 
 ## Known issues & status
