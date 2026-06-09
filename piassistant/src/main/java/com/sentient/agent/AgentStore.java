@@ -45,8 +45,19 @@ public class AgentStore {
 
     public Path dir() { return dir; }
 
+    /**
+     * Allowlist of safe id characters so a REST path param (e.g.
+     * {@code DELETE /api/agents/..%2f..%2fvictim}) can never traverse out of
+     * {@code ~/.sentient_agents} via {@code dir.resolve(id+".json")}. Minted ids
+     * are {@code agt_<hex>_<hex>}; we accept any letters/digits/underscore/hyphen
+     * (no dot, slash, or backslash — so no "..", no path separator, no extension trick).
+     */
+    static boolean isValidId(String id) {
+        return id != null && !id.isEmpty() && id.matches("[A-Za-z0-9_-]+");
+    }
+
     public void save(AgentRecord r) {
-        if (r == null || r.id == null) return;
+        if (r == null || !isValidId(r.id)) return;
         synchronized (lock) {
             Path dst = dir.resolve(r.id + ".json");
             Path tmp = dir.resolve(r.id + ".json.tmp");
@@ -66,7 +77,7 @@ public class AgentStore {
     }
 
     public AgentRecord load(String id) {
-        if (id == null) return null;
+        if (!isValidId(id)) return null;
         synchronized (lock) {
             Path p = dir.resolve(id + ".json");
             if (!Files.exists(p)) return null;
@@ -102,7 +113,7 @@ public class AgentStore {
     }
 
     public boolean delete(String id) {
-        if (id == null) return false;
+        if (!isValidId(id)) return false;
         synchronized (lock) {
             try {
                 return Files.deleteIfExists(dir.resolve(id + ".json"));
