@@ -85,9 +85,18 @@ public class WebServer {
     private String currentSessionId = "";
 
     // Response control — for stop/interrupt
-    private volatile boolean responseActive = false;
-    private volatile Thread activeStreamThread;
-    private volatile Thread activeAudioThread;
+    /**
+     * Per-turn response control. Each chat turn gets its own {@code Turn} so a
+     * finishing or stopped turn can't clobber another in-flight turn's pacing or
+     * threads (multiple tabs, or voice + web at once). {@link #currentTurn} points
+     * at the most recent turn — the one a "stop" cancels.
+     */
+    private static final class Turn {
+        volatile boolean active = true;
+        volatile Thread streamThread;
+        volatile Thread audioThread;
+    }
+    private volatile Turn currentTurn;
 
     public WebServer() {
         this.groq = new GroqService();
@@ -414,10 +423,17 @@ public class WebServer {
                     case "init":
                         String sid = msg.has("sessionId") ? msg.get("sessionId").getAsString() : "";
                         if (!sid.equals(currentSessionId)) {
+                            // Conversation history is shared (single-user design). Only reset it
+                            // when this is the sole connected client — a genuine fresh session /
+                            // reconnect. A second concurrent tab must NOT wipe the first tab's
+                            // in-flight conversation. (Full per-session history is a future item.)
+                            boolean soleClient = clients.size() <= 1;
                             currentSessionId = sid;
-                            groq.extractSessionProfile();
-                            groq.clearHistory();
-                            
+                            if (soleClient) {
+                                groq.extractSessionProfile();
+                                groq.clearHistory();
+                            }
+
                             String username = ProfileManager.getInstance().getUserProfile().username;
                             JsonObject welcome = new JsonObject();
                             welcome.addProperty("type", "system");
@@ -1316,8 +1332,28 @@ public class WebServer {
                 broadcast(cmdMsg);
             }
 
-            // Mark response as active
-            responseActive = true;
+            // Command-only replies (e.g. just [CMD:SWITCH_TASKS]) strip to empty —
+            // don't synthesize empty TTS or stream a blank word. The server-side
+            // command side effects already ran above, so just close the turn.
+            if (cleanResponse.isBlank()) {
+                JsonObject done = new JsonObject();
+                done.addProperty("type", "chat_done");
+                broadcast(done);
+                if (shouldContinue && listener != null) {
+                    if (playOnServer) {
+                        listener.startListening();
+                    } else {
+                        JsonObject rec = new JsonObject();
+                        rec.addProperty("type", "web_record");
+                        broadcast(rec);
+                    }
+                }
+                return;
+            }
+
+            // Per-turn response control — this turn owns its active flag + threads.
+            Turn turn = new Turn();
+            currentTurn = turn;
 
             // Generate TTS audio
             TextToSpeech tts = new TextToSpeech();
@@ -1341,11 +1377,11 @@ public class WebServer {
                     wordMsg.addProperty("word", word);
                     broadcast(wordMsg);
                     
-                    if (responseActive) {
+                    if (turn.active) {
                         try {
                             Thread.sleep(delay);
                         } catch (InterruptedException e) {
-                            responseActive = false; // flush remainder instantly
+                            turn.active = false; // flush remainder instantly
                         }
                     }
                 }
@@ -1354,7 +1390,7 @@ public class WebServer {
                 broadcast(done);
             });
             streamThread.setDaemon(true);
-            activeStreamThread = streamThread;
+            turn.streamThread = streamThread;
             streamThread.start();
 
             // Play audio simultaneously
@@ -1394,8 +1430,8 @@ public class WebServer {
                     } catch (InterruptedException ignored) {
                     }
 
-                    boolean wasStopped = !responseActive;
-                    responseActive = false;
+                    boolean wasStopped = !turn.active;
+                    turn.active = false;
 
                     if (shouldContinue && !wasStopped && listener != null) {
                         try {
@@ -1414,7 +1450,7 @@ public class WebServer {
                     }
                 });
                 audioThread.setDaemon(true);
-                activeAudioThread = audioThread;
+                turn.audioThread = audioThread;
                 audioThread.start();
             } else {
                 // No audio — wait for stream to finish, then continue
@@ -1423,8 +1459,9 @@ public class WebServer {
                         streamThread.join(30000);
                     } catch (InterruptedException ignored) {
                     }
-                    responseActive = false;
-                    if (shouldContinue && listener != null) {
+                    boolean wasStopped = !turn.active;
+                    turn.active = false;
+                    if (shouldContinue && !wasStopped && listener != null) {
                         try {
                             Thread.sleep(1000);
                         } catch (InterruptedException ignored) {
@@ -1439,11 +1476,15 @@ public class WebServer {
     }
 
     private void stopResponse() {
-        responseActive = false;
+        Turn t = currentTurn;
+        if (t != null) {
+            t.active = false;
+            Thread st = t.streamThread;
+            if (st != null) st.interrupt();
+            Thread at = t.audioThread;
+            if (at != null) at.interrupt(); // also stop the audio/continue thread
+        }
         TextToSpeech.stopPlayback();
-        Thread st = activeStreamThread;
-        if (st != null)
-            st.interrupt();
         if (listener != null) {
             listener.cancelTranscription();
             listener.setTtsSpeaking(false); // ensure TTS flag is cleared
