@@ -64,7 +64,17 @@ function togglePanel(name) {
     }
 }
 
+// Phones get single-panel mode: the sidebar becomes a bottom tab bar (CSS)
+// and opening a panel closes the others, since the smart grid would split a
+// 390px screen into unusable slivers.
+function isMobileLayout() {
+    return window.innerWidth < 700;
+}
+
 function openPanel(name) {
+    if (isMobileLayout()) {
+        [...activePanels].filter(p => p !== name).forEach(p => closePanel(p));
+    }
     activePanels.add(name);
     // Add to end of slots
     if (!panelSlots.includes(name)) panelSlots.push(name);
@@ -248,6 +258,20 @@ function swapPanels(a, b) {
 
 // Initialize drag on any panels already in the DOM
 document.querySelectorAll('.panel').forEach(setupDraggable);
+
+// Collapse to the most recent panel when the viewport shrinks across the
+// mobile breakpoint (e.g. phone rotation, split-screen).
+let wasMobileLayout = isMobileLayout();
+window.addEventListener('resize', () => {
+    const mobile = isMobileLayout();
+    if (mobile === wasMobileLayout) return;
+    wasMobileLayout = mobile;
+    if (mobile && panelSlots.length > 1) {
+        const keep = panelSlots[panelSlots.length - 1];
+        [...activePanels].filter(p => p !== keep).forEach(p => closePanel(p));
+    }
+    updateGrid();
+});
 
 // ── Sidebar buttons ─────────────────────────────────
 

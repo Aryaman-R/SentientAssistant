@@ -4372,3 +4372,91 @@ body {
     pointer-events: auto;
     transform: translateX(-50%) translateY(0);
 }
+
+/* ════════════════════════════════════════════════════
+   Mobile — bottom tab bar + single-panel mode (<700px)
+   JS side: isMobileLayout() in app.js keeps one panel open.
+   ════════════════════════════════════════════════════ */
+
+@media (max-width: 699px) {
+    body {
+        flex-direction: column;
+    }
+
+    .content-area {
+        order: 1;
+        min-height: 0;
+    }
+
+    .sidebar {
+        order: 2;
+        flex-direction: row;
+        width: 100%;
+        min-width: 0;
+        height: auto;
+        padding: 4px 6px calc(4px + env(safe-area-inset-bottom, 0px));
+        gap: 2px;
+        border-right: none;
+        border-top: 1px solid var(--border-dark);
+        overflow-x: auto;
+        overflow-y: hidden;
+    }
+
+    .brand,
+    .sidebar-spacer,
+    .bound-master-badge,
+    .connection-status .status-text {
+        display: none;
+    }
+
+    .nav-btn {
+        width: 48px;
+        min-width: 48px;
+        height: 48px;
+        flex-shrink: 0;
+    }
+
+    .nav-btn.active::before {
+        left: 12px;
+        right: 12px;
+        top: auto;
+        bottom: 0;
+        width: auto;
+        height: 3px;
+        border-radius: 2px 2px 0 0;
+    }
+
+    .connection-status {
+        margin: 0 4px;
+        align-self: center;
+    }
+
+    .panel-close {
+        min-width: 40px;
+        min-height: 40px;
+    }
+
+    .panel-header {
+        padding-top: calc(env(safe-area-inset-top, 0px));
+    }
+
+    .pulse-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .palette-overlay {
+        padding-top: 8vh;
+    }
+
+    .scroll-pill {
+        bottom: 78px;
+    }
+}
+
+/* Touch devices: hover-revealed controls must be visible */
+@media (hover: none) {
+    .track-play-btn {
+        opacity: 1;
+        color: var(--text-muted);
+    }
+}
