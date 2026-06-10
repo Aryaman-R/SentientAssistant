@@ -321,6 +321,17 @@ function getMasterHttpBase() {
 // fetch('/api/...') whenever the master server may live on a different host.
 window.api = function api(path) { return getMasterHttpBase() + path; };
 
+// Popups (OAuth flows, artefact downloads) can't carry the X-Sentient-Token
+// header, so the token must ride the query string — the server's readToken
+// accepts ?token=. Without this, every "Connect Spotify/Google" popup 401s
+// once a device password is set.
+window.apiPopupUrl = function apiPopupUrl(path) {
+    const base = getMasterHttpBase() + path;
+    const tok = typeof getSentientToken === 'function' ? getSentientToken() : '';
+    if (!tok || tok === 'OPEN') return base;
+    return base + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(tok);
+};
+
 // ── Mesh failover state (STRETCH §9 Phase 3) ─────────────
 // Cached list of paired peers (last-known mesh_peers payload). Used by the
 // failover walker when the current master keeps refusing connections.
@@ -1624,7 +1635,7 @@ async function checkGoogleTasksStatus() {
 
 if (tasksGoogleConnectBtn) {
     tasksGoogleConnectBtn.addEventListener('click', () => {
-        window.open(api('/api/tasks/google/auth'), '_blank', 'width=500,height=700');
+        window.open(apiPopupUrl('/api/tasks/google/auth'), '_blank', 'width=500,height=700');
         const poll = setInterval(async () => {
             try {
                 const res = await fetch(api('/api/tasks/google/status'));
@@ -1994,7 +2005,7 @@ function applySpotifyHealthBanner(data) {
         const main = document.getElementById('spotifyMain');
         if (main) main.insertBefore(banner, main.firstChild);
     }
-    const reconnectHtml = `<button class="spotify-connect-btn spotify-reconnect-btn" onclick="window.open(api('/api/spotify/auth'),'_blank','width=500,height=700')">RECONNECT SPOTIFY</button>`;
+    const reconnectHtml = `<button class="spotify-connect-btn spotify-reconnect-btn" onclick="window.open(apiPopupUrl('/api/spotify/auth'),'_blank','width=500,height=700')">RECONNECT SPOTIFY</button>`;
     const msg = (data && data.error) || 'Spotify API is unreachable.';
     banner.innerHTML = `
         <div class="spotify-devmode-title">⚠ SPOTIFY API NOT WORKING</div>
@@ -2015,7 +2026,7 @@ function showSpotifyMain() {
 
 // Connect button
 document.getElementById('spotifyConnectBtn').addEventListener('click', () => {
-    window.open(api('/api/spotify/auth'), '_blank', 'width=500,height=700');
+    window.open(apiPopupUrl('/api/spotify/auth'), '_blank', 'width=500,height=700');
     // Poll for successful auth
     const authPoll = setInterval(async () => {
         try {
@@ -2741,7 +2752,7 @@ if (calendarAuthBtn) {
     calendarAuthBtn.addEventListener('click', () => {
         // Tasks and Calendar share a single OAuth token file + auth endpoint;
         // use api(...) so it works when sentient_masterHost points elsewhere.
-        window.open(api('/api/tasks/google/auth'), '_blank', 'width=500,height=700');
+        window.open(apiPopupUrl('/api/tasks/google/auth'), '_blank', 'width=500,height=700');
         const pollInterval = setInterval(async () => {
             try {
                 await fetch(api('/api/calendar/refresh-auth'), { method: 'POST' });
@@ -3149,8 +3160,8 @@ if (calAiBtn) {
                     const card = document.createElement('div');
                     card.className = 'ai-sug-card';
                     card.innerHTML = `
-                        <div class="ai-sug-title">${sug.action.toUpperCase()}: ${sug.title}</div>
-                        <div class="ai-sug-desc">${sug.description || ''}</div>
+                        <div class="ai-sug-title">${escapeHtml(sug.action.toUpperCase())}: ${escapeHtml(sug.title || '')}</div>
+                        <div class="ai-sug-desc">${escapeHtml(sug.description || '')}</div>
                         <div class="ai-sug-time">${sug.start ? new Date(sug.start).toLocaleString() : ''} - ${sug.end ? new Date(sug.end).toLocaleString() : ''}</div>
                     `;
 
@@ -3825,7 +3836,7 @@ async function refreshChatGraph() {
             return `
                 <div class="chat-graph-row ${roleClass}">
                     <span class="chat-graph-role">${(n.role || '?').toUpperCase()}</span>
-                    <span class="chat-graph-content" title="${(n.content || '').replace(/"/g, '&quot;')}">${abbrevText(n.content, 70)}</span>
+                    <span class="chat-graph-content" title="${escapeHtml(n.content || '')}">${escapeHtml(abbrevText(n.content, 70))}</span>
                     <span class="chat-graph-meta">${time}${model}${toolsTxt}</span>
                     <div class="chat-graph-actions">
                         <button class="timer-btn play-btn" data-graph-audit="${n.id}" style="padding:2px 8px;font-size:11px">AUDIT</button>
@@ -4169,14 +4180,14 @@ async function refreshHaDevices() {
         haShowFeedback(`${devices.length} device(s) loaded.`, 'success');
         haDeviceList.innerHTML = devices.slice(0, 200).map(d => `
             <div class="ha-device-row">
-                <span class="ha-device-domain">${d.domain}</span>
-                <span class="ha-device-name">${d.name || d.entity_id}</span>
-                <span class="ha-device-entity">${d.entity_id}</span>
-                <span class="ha-device-state">${d.state}</span>
+                <span class="ha-device-domain">${escapeHtml(d.domain || '')}</span>
+                <span class="ha-device-name">${escapeHtml(d.name || d.entity_id || '')}</span>
+                <span class="ha-device-entity">${escapeHtml(d.entity_id || '')}</span>
+                <span class="ha-device-state">${escapeHtml(d.state || '')}</span>
                 <div class="ha-device-actions">
-                    <button class="timer-btn play-btn" data-ha-call="${d.entity_id}|toggle" style="padding:2px 6px;font-size:10px">TOGGLE</button>
-                    <button class="timer-btn play-btn" data-ha-call="${d.entity_id}|turn_on" style="padding:2px 6px;font-size:10px">ON</button>
-                    <button class="timer-btn play-btn" data-ha-call="${d.entity_id}|turn_off" style="padding:2px 6px;font-size:10px">OFF</button>
+                    <button class="timer-btn play-btn" data-ha-call="${escapeHtml(d.entity_id || '')}|toggle" style="padding:2px 6px;font-size:10px">TOGGLE</button>
+                    <button class="timer-btn play-btn" data-ha-call="${escapeHtml(d.entity_id || '')}|turn_on" style="padding:2px 6px;font-size:10px">ON</button>
+                    <button class="timer-btn play-btn" data-ha-call="${escapeHtml(d.entity_id || '')}|turn_off" style="padding:2px 6px;font-size:10px">OFF</button>
                 </div>
             </div>
         `).join('');
@@ -4262,12 +4273,12 @@ async function refreshCards() {
         cardsList.innerHTML = list.slice(0, 100).map(c => {
             return `
                 <div class="card-row">
-                    <span class="card-deck">${c.deck || 'default'}</span>
-                    <span class="card-front" title="${(c.front || '').replace(/"/g,'&quot;')}">${abbrevText(c.front, 60)}</span>
-                    <span class="card-back" title="${(c.back || '').replace(/"/g,'&quot;')}">${abbrevText(c.back, 60)}</span>
-                    <span class="card-due">due ${c.dueDate || '—'}</span>
+                    <span class="card-deck">${escapeHtml(c.deck || 'default')}</span>
+                    <span class="card-front" title="${escapeHtml(c.front || '')}">${escapeHtml(abbrevText(c.front, 60))}</span>
+                    <span class="card-back" title="${escapeHtml(c.back || '')}">${escapeHtml(abbrevText(c.back, 60))}</span>
+                    <span class="card-due">due ${escapeHtml(c.dueDate || '—')}</span>
                     <span class="card-meta">int=${c.interval} ease=${(c.ease || 0).toFixed(2)}</span>
-                    <button class="timer-btn stop-btn" data-card-del="${c.id}" style="padding:2px 6px;font-size:10px">DEL</button>
+                    <button class="timer-btn stop-btn" data-card-del="${escapeHtml(String(c.id || ''))}" style="padding:2px 6px;font-size:10px">DEL</button>
                 </div>
             `;
         }).join('');
@@ -4729,13 +4740,13 @@ const setGoogleTasks = document.getElementById('settingsGoogleTasksBtn');
 const setGoogleCal = document.getElementById('settingsGoogleCalBtn');
 if (setGoogleTasks) {
     setGoogleTasks.addEventListener('click', () => {
-        window.open(api('/api/tasks/google/auth'), '_blank', 'width=500,height=700');
+        window.open(apiPopupUrl('/api/tasks/google/auth'), '_blank', 'width=500,height=700');
     });
 }
 if (setGoogleCal) {
     setGoogleCal.addEventListener('click', () => {
         // Google Calendar shares the same OAuth file as Google Tasks; reuse that route.
-        window.open(api('/api/tasks/google/auth'), '_blank', 'width=500,height=700');
+        window.open(apiPopupUrl('/api/tasks/google/auth'), '_blank', 'width=500,height=700');
     });
 }
 
@@ -5786,7 +5797,7 @@ function wireAgentDetail(a) {
 
     document.querySelectorAll('.agent-art-view').forEach(b => b.onclick = () => {
         const name = b.getAttribute('data-name');
-        window.open(api('/api/agents/' + encodeURIComponent(a.id) + '/artefact/' + encodeURIComponent(name)), '_blank');
+        window.open(apiPopupUrl('/api/agents/' + encodeURIComponent(a.id) + '/artefact/' + encodeURIComponent(name)), '_blank');
     });
     document.querySelectorAll('.agent-art-copy').forEach(b => b.onclick = async () => {
         try {

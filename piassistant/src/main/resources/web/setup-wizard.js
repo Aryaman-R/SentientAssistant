@@ -460,17 +460,32 @@
     }
 
     async function stepPassword(el) {
+        // Changing an EXISTING password requires the current one (server rule)
+        // — without this field, re-running the wizard always 401'd here.
+        let passwordSet = false;
+        try {
+            const st = await fetch(api('/api/auth/status')).then(x => x.json());
+            passwordSet = !!st.required;
+        } catch (e) { /* server unreachable — render the simple form */ }
+
         el.innerHTML = `
             <div class="setup-h2">STEP — DEVICE PASSWORD</div>
-            <div class="setup-h1">Set a password to gate access.</div>
+            <div class="setup-h1">${passwordSet ? 'A password is already set.' : 'Set a password to gate access.'}</div>
             <div class="setup-lede">
                 Every browser opening this app will be asked once. The password is salted + hashed and
                 stored only on this machine. ${state.hostMode === 'funnel' ? '<strong>Required</strong> before enabling public Funnel.' : 'Strongly recommended for any LAN-or-wider setup.'}
                 <br><br>
-                <small>Leave blank and click <strong>SAVE</strong> to disable auth (LAN-trust mode).</small>
+                <small>${passwordSet
+                    ? 'Enter the current password to change it, or just hit NEXT to keep it.'
+                    : 'Leave blank and click <strong>SAVE</strong> to disable auth (LAN-trust mode).'}</small>
             </div>
+            ${passwordSet ? `
             <div class="setup-row">
-                <div class="setup-row-label">Password <small>min 6 characters</small></div>
+                <div class="setup-row-label">Current password</div>
+                <input class="setup-row-input" type="password" id="pwCurrentInput" placeholder="" autocomplete="current-password">
+            </div>` : ''}
+            <div class="setup-row">
+                <div class="setup-row-label">${passwordSet ? 'New password' : 'Password'} <small>min 6 characters</small></div>
                 <input class="setup-row-input" type="password" id="pwInput" placeholder="" autocomplete="new-password">
                 <button class="setup-row-action primary" id="pwSaveBtn">SAVE</button>
             </div>
@@ -486,9 +501,12 @@
             }
             status.innerHTML = `<div class="setup-row-label">Saving…</div>`;
             try {
+                const body = { password: v };
+                const cur = el.querySelector('#pwCurrentInput');
+                if (cur && cur.value) body.currentPassword = cur.value;
                 const r = await fetch(api('/api/auth/password'), {
                     method: 'POST', headers: {'Content-Type':'application/json'},
-                    body: JSON.stringify({ password: v }),
+                    body: JSON.stringify(body),
                 });
                 const d = await r.json();
                 if (!r.ok || d.error) {
@@ -536,9 +554,9 @@
         const SPOTIFY_REDIRECT = location.protocol + '//' + (location.hostname || '127.0.0.1') + ':7070/api/spotify/callback';
         const GOOGLE_REDIRECT  = location.protocol + '//' + (location.hostname || '127.0.0.1') + ':7070/api/tasks/google/callback';
         const ENV_META = [
+            // Rows must stay in sync with SetupService.ENV_WHITELIST — the
+            // server 400s any other key, so don't list keys it won't accept.
             { key: 'GROQ_API_KEY',          label: 'Groq API key',           desc: 'Built-in chat path (free tier available).', link: 'https://console.groq.com/keys', placeholder: 'gsk_…' },
-            { key: 'OPENAI_API_KEY',        label: 'OpenAI API key',         desc: 'Optional vision / transcription fallback.', link: 'https://platform.openai.com/api-keys', placeholder: 'sk-…' },
-            { key: 'GEMINI_API_KEY',        label: 'Google Gemini key',      desc: 'Camera vision analysis.', link: 'https://aistudio.google.com/app/apikey', placeholder: 'AIza…' },
             { key: 'SPOTIFY_CLIENT_ID',     label: 'Spotify Client ID',      desc: 'OAuth app credentials. Add redirect URI <code>' + SPOTIFY_REDIRECT + '</code> in your Spotify app settings.', link: 'https://developer.spotify.com/dashboard', placeholder: '…' },
             { key: 'SPOTIFY_CLIENT_SECRET', label: 'Spotify Client Secret',  desc: 'Same Spotify app.', link: 'https://developer.spotify.com/dashboard', placeholder: '…' },
             { key: 'GOOGLE_CLIENT_ID',      label: 'Google OAuth Client ID', desc: 'Tasks + Calendar share this client. Enable Google Tasks API + Google Calendar API. Add redirect URI <code>' + GOOGLE_REDIRECT + '</code>.', link: 'https://console.cloud.google.com/apis/credentials', placeholder: '…apps.googleusercontent.com' },
@@ -630,11 +648,11 @@
             </div>
         `;
         el.querySelector('#intGoogleBtn').addEventListener('click', () => {
-            window.open(api('/api/tasks/google/auth'), '_blank', 'width=500,height=700');
+            window.open(apiPopupUrl('/api/tasks/google/auth'), '_blank', 'width=500,height=700');
             setTimeout(() => probe('intGoogleStatus', '/api/tasks/google/status', 'authenticated'), 3000);
         });
         el.querySelector('#intSpotifyBtn').addEventListener('click', () => {
-            window.open(api('/api/spotify/auth'), '_blank', 'width=500,height=700');
+            window.open(apiPopupUrl('/api/spotify/auth'), '_blank', 'width=500,height=700');
             setTimeout(() => probe('intSpotifyStatus', '/api/spotify/status', 'authenticated'), 3000);
         });
         async function probe(badgeId, url, key) {
