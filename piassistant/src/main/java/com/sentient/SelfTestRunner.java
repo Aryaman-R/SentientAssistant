@@ -23,6 +23,8 @@ public final class SelfTestRunner {
             "com.sentient.service.FlashcardSelfTest",
             "com.sentient.service.ChatGraphSelfTest",
             "com.sentient.service.HomeAssistantSelfTest",
+            "com.sentient.service.InsightSelfTest",
+            "com.sentient.service.AlarmSelfTest",
             "com.sentient.mesh.MeshSelfTest",
             "com.sentient.mesh.MeshSyncScenario",
             "com.sentient.mesh.MeshGossipScenario",

@@ -31,6 +31,7 @@ public final class BriefingSelfTest {
         try {
             testPersistenceRoundTrip();
             testTemplateRender();
+            testInsightsSlot();
             testFirePreviewHitsSink();
             testQuietHoursPersist();
             System.out.println("[BriefingSelfTest] all checks PASSED");
@@ -64,6 +65,26 @@ public final class BriefingSelfTest {
         require(rendered.contains("Hi "), "username slot resolved");
         require(rendered.contains(java.time.LocalDate.now().toString()),
                 "date slot resolved to today");
+        Files.deleteIfExists(tmp);
+    }
+
+    private static void testInsightsSlot() throws IOException {
+        Path tmp = Files.createTempFile("briefings-", ".json");
+        Files.deleteIfExists(tmp);
+        BriefingService a = new BriefingService(msg -> {}, tmp);
+        // No supplier wired → slot renders empty.
+        require("A  B".equals(a.render("A {{insights}} B")),
+                "{{insights}} renders empty without a supplier");
+        // Wired supplier → text inserted; and because it's the LAST replace,
+        // {{slot}} tokens inside the supplied text must NOT be expanded.
+        a.setInsightsSupplier(() -> "This week: 5 chats. {{username}} stays literal.");
+        String r = a.render("Brief: {{insights}}");
+        require(r.contains("This week: 5 chats."), "insights text inserted");
+        require(r.contains("{{username}} stays literal."),
+                "tokens inside the insights text are not double-expanded, got: " + r);
+        // A throwing supplier degrades to an empty slot, not a failed briefing.
+        a.setInsightsSupplier(() -> { throw new RuntimeException("boom"); });
+        require("XY".equals(a.render("X{{insights}}Y")), "throwing supplier renders empty");
         Files.deleteIfExists(tmp);
     }
 

@@ -76,12 +76,24 @@ public final class BriefingService {
     private ScheduledExecutorService scheduler;
     private ScheduledFuture<?> tickTask;
     private volatile boolean running = false;
+    /**
+     * Optional provider for the {@code {{insights}}} slot (a short plain-text
+     * stats summary, see {@code InsightService.summaryLine()}). Injected via
+     * setter so this service stays free of statistics (and the existing
+     * construction sites stay untouched). Null → the slot renders empty.
+     */
+    private volatile java.util.function.Supplier<String> insightsSupplier;
 
     public BriefingService(Consumer<JsonObject> sink) { this(sink, FILE); }
     public BriefingService(Consumer<JsonObject> sink, Path file) {
         this.sink = sink;
         this.file = file;
         load();
+    }
+
+    /** Wire the {@code {{insights}}} slot provider (see {@link #render}). */
+    public void setInsightsSupplier(java.util.function.Supplier<String> supplier) {
+        this.insightsSupplier = supplier;
     }
 
     public Path file() { return file; }
@@ -260,7 +272,21 @@ public final class BriefingService {
         out = out.replace("{{habits}}", joinList(safeHabits(), "no habits tracked"));
         out = out.replace("{{tasks_today}}", joinList(tasksToday(), "no tasks for today"));
         out = out.replace("{{goals}}", joinList(safeGoals(), "no goals set"));
+        // {{insights}} MUST be replaced last: the supplied text is arbitrary
+        // and sequential String.replace would otherwise double-expand any
+        // {{slot}} tokens it happens to contain.
+        out = out.replace("{{insights}}", safeInsights());
         return out;
+    }
+
+    private String safeInsights() {
+        try {
+            java.util.function.Supplier<String> s = insightsSupplier;
+            String text = s == null ? null : s.get();
+            return text == null ? "" : text;
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     private static String joinList(List<String> items, String emptyText) {

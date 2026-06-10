@@ -142,6 +142,54 @@ public final class EventLog {
     }
 
     /**
+     * Rotation-aware variant of {@link #readSince}: also scans rotated
+     * siblings ({@code <fileName>.yyyyMMdd-HHmmss-<n>}, see the rename in
+     * {@link #log}) so a window that crosses the 25 MB rotation boundary
+     * doesn't silently truncate. Rotated files whose lastModified is older
+     * than {@code sinceMs} are pruned without being read (a rotated file's
+     * mtime is its newest row, so nothing inside can match). Rows are parsed
+     * exactly like {@link #readSince} (unparseable lines skipped), filtered
+     * to {@code ts >= sinceMs} and returned sorted by ts ascending.
+     */
+    public List<JsonObject> readSinceAll(long sinceMs) {
+        List<Path> sources = new ArrayList<>();
+        Path parent = file.getParent();
+        String prefix = file.getFileName().toString() + ".";
+        if (parent != null && Files.isDirectory(parent)) {
+            try (java.util.stream.Stream<Path> siblings = Files.list(parent)) {
+                siblings.filter(p -> p.getFileName().toString().startsWith(prefix))
+                        .filter(p -> {
+                            try { return Files.getLastModifiedTime(p).toMillis() >= sinceMs; }
+                            catch (IOException e) { return true; } // can't tell — read it
+                        })
+                        .forEach(sources::add);
+            } catch (IOException e) {
+                System.err.println("[EventLog] sibling scan failed: " + e.getMessage());
+            }
+        }
+        sources.add(file); // active file last; sort below fixes ordering anyway
+        List<JsonObject> out = new ArrayList<>();
+        for (Path src : sources) {
+            if (!Files.exists(src)) continue;
+            try {
+                for (String line : Files.readAllLines(src, StandardCharsets.UTF_8)) {
+                    if (line.isBlank()) continue;
+                    try {
+                        JsonObject o = JsonParser.parseString(line).getAsJsonObject();
+                        long ts = o.has("ts") ? o.get("ts").getAsLong() : 0L;
+                        if (ts >= sinceMs) out.add(o);
+                    } catch (Exception ignored) {}
+                }
+            } catch (IOException e) {
+                System.err.println("[EventLog] read failed: " + e.getMessage());
+            }
+        }
+        out.sort(java.util.Comparator.comparingLong(
+                o -> o.has("ts") ? o.get("ts").getAsLong() : 0L));
+        return out;
+    }
+
+    /**
      * Naive frequency table: count of each event type within the last
      * {@code windowMs}. Used by anomaly hints and the briefing engine to
      * detect "X didn't happen today even though it usually does."

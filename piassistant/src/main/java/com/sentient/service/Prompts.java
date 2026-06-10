@@ -67,8 +67,9 @@ public final class Prompts {
 
     /**
      * The canonical command list. State-mutating tags (tasks, commitments, profile,
-     * memory, credentials, agents) are handled in {@code WebServer.handleChat};
-     * UI-only tags (SWITCH_*, SET_TIMER, SET_ALARM) are executed in the browser.
+     * memory, credentials, agents, alarms) are handled in {@code WebServer.handleChat};
+     * UI-only tags (SWITCH_*, SET_TIMER) are executed in the browser. Alarms are
+     * persisted to the profile and rung server-side by {@link AlarmService}.
      */
     private static String commandCatalogue() {
         StringBuilder sb = new StringBuilder();

@@ -63,6 +63,8 @@ public class WebServer {
     private final com.sentient.service.ChatGraphStore chatGraph;
     private final com.sentient.service.EventLog eventLog;
     private final com.sentient.service.BriefingService briefings;
+    private final com.sentient.service.InsightService insights;
+    private final com.sentient.service.AlarmService alarmService;
     private final com.sentient.service.HomeAssistantService homeAssistant;
     private final com.sentient.service.FlashcardService cards;
     private final com.sentient.service.PresenceService presence;
@@ -130,6 +132,20 @@ public class WebServer {
         this.homeAssistant = new com.sentient.service.HomeAssistantService();
         // STRETCH §12: spaced-repetition flashcards.
         this.cards = new com.sentient.service.FlashcardService();
+        // STRETCH §7 read side: pure-statistics insights over the event log +
+        // chat graph + memory/KG/cards. No LLM, per-master (never replicates).
+        this.insights = new com.sentient.service.InsightService(
+                this.eventLog, this.memory, this.kg, this.chatGraph, this.cards);
+        // Let briefing templates embed a week-at-a-glance via {{insights}}.
+        this.briefings.setInsightsSupplier(this.insights::summaryLine);
+        // Working alarms: ring the profile-stored "HH:mm" alarms over WS.
+        // Snapshot the live list inside the supplier so the tick thread never
+        // iterates a list the mesh thread is mutating.
+        this.alarmService = new com.sentient.service.AlarmService(
+                () -> new java.util.ArrayList<>(
+                        ProfileManager.getInstance().getUserProfile().alarms),
+                this::broadcast,
+                java.time.Clock.systemDefaultZone());
         // STRETCH §1: ambient room awareness (browser channel only for v1).
         this.presence = new com.sentient.service.PresenceService();
         // STRETCH §5: long-running agent runtime. Reuses the chat engines for a
@@ -195,6 +211,9 @@ public class WebServer {
         // STRETCH §7: kick the briefing scheduler.
         briefings.start();
 
+        // Kick the alarm scheduler (daemon, 20s tick).
+        alarmService.start();
+
         // Open browser automatically (best-effort, all three desktop OSes).
         try {
             String os = System.getProperty("os.name").toLowerCase();
@@ -219,6 +238,7 @@ public class WebServer {
         }
         mesh.stopMaintenance();
         briefings.stop();
+        alarmService.stop();
         if (agents != null) agents.shutdown();
         app.stop();
     }
@@ -746,6 +766,18 @@ public class WebServer {
         JsonObject msg = new JsonObject();
         msg.addProperty("type", "vault_updated");
         broadcast(msg);
+    }
+
+    /** Snapshot of the profile's alarms as {@code {alarms:["HH:mm",…]}}. */
+    private static JsonObject alarmsJson() {
+        JsonObject out = new JsonObject();
+        com.google.gson.JsonArray arr = new com.google.gson.JsonArray();
+        for (String a : new java.util.ArrayList<>(
+                ProfileManager.getInstance().getUserProfile().alarms)) {
+            arr.add(a);
+        }
+        out.add("alarms", arr);
+        return out;
     }
 
     /** Broadcast a {@code {type:"command", action, param}} message to every client. */
@@ -1331,6 +1363,31 @@ public class WebServer {
                     continue;
                 }
 
+                // Handle SET_ALARM / DELETE_ALARM server-side — advertised in
+                // Prompts forever but previously implemented nowhere (dead
+                // commands). The AlarmService scheduler does the actual ringing.
+                if (("SET_ALARM".equals(cmd[0]) || "DELETE_ALARM".equals(cmd[0]))
+                        && cmd[1] != null) {
+                    String alarmTime = com.sentient.service.AlarmService
+                            .normalizeTime(cmd[1].trim());
+                    if (alarmTime == null) {
+                        JsonObject warn = new JsonObject();
+                        warn.addProperty("type", "system");
+                        warn.addProperty("text", "Invalid alarm time '" + cmd[1].trim()
+                                + "' — expected HH:mm (24h).");
+                        broadcast(warn);
+                        continue;
+                    }
+                    if ("SET_ALARM".equals(cmd[0])) {
+                        ProfileManager.getInstance().addAlarm(alarmTime);
+                        broadcastCommand("ALARM_SET", alarmTime);
+                    } else {
+                        ProfileManager.getInstance().removeAlarm(alarmTime);
+                        broadcastCommand("ALARM_DELETED", alarmTime);
+                    }
+                    continue;
+                }
+
                 JsonObject cmdMsg = new JsonObject();
                 cmdMsg.addProperty("type", "command");
                 cmdMsg.addProperty("action", cmd[0]);
@@ -1718,6 +1775,36 @@ public class WebServer {
             String name = ctx.pathParam("name");
             ProfileManager.getInstance().removeCommitment(name);
             ctx.json(ProfileManager.getInstance().getUserProfile().commitments);
+        });
+
+        // Alarms CRUD — alarms live in the profile as "HH:mm" strings; the
+        // AlarmService scheduler rings them.
+        app.get("/api/alarms", ctx -> {
+            ctx.result(alarmsJson().toString());
+            ctx.contentType("application/json");
+        });
+
+        app.post("/api/alarms", ctx -> {
+            JsonObject body = ctx.body() == null || ctx.body().isBlank()
+                    ? new JsonObject() : gson.fromJson(ctx.body(), JsonObject.class);
+            String time = body.has("time") ? body.get("time").getAsString().trim() : "";
+            String normalized = com.sentient.service.AlarmService.normalizeTime(time);
+            if (normalized == null) {
+                JsonObject err = new JsonObject();
+                err.addProperty("error", "time must be HH:mm (24h)");
+                ctx.status(400).result(err.toString());
+                ctx.contentType("application/json");
+                return;
+            }
+            ProfileManager.getInstance().addAlarm(normalized);
+            ctx.status(201).result(alarmsJson().toString());
+            ctx.contentType("application/json");
+        });
+
+        app.delete("/api/alarms/{time}", ctx -> {
+            ProfileManager.getInstance().removeAlarm(ctx.pathParam("time"));
+            ctx.result(alarmsJson().toString());
+            ctx.contentType("application/json");
         });
 
         // ── Spotify Endpoints ──────────────────────────────
@@ -3173,6 +3260,21 @@ public class WebServer {
             briefings.setQuietHours(getStr(body, "start", "23:00"), getStr(body, "end", "07:00"));
             ctx.result("{\"success\":true,\"start\":\"" + briefings.quietStart()
                     + "\",\"end\":\"" + briefings.quietEnd() + "\"}");
+            ctx.contentType("application/json");
+        });
+
+        // ── Insights (STRETCH §7 read side) ─────────────────
+        // Pure-statistics week-at-a-glance; cached 60s inside the service so
+        // the dashboard can poll without hammering the NDJSON reads.
+        app.get("/api/insights", ctx -> {
+            int days = 7;
+            String q = ctx.queryParam("days");
+            if (q != null && !q.isBlank()) {
+                try { days = Integer.parseInt(q.trim()); }
+                catch (NumberFormatException ignored) {}
+            }
+            // compute() clamps to 1..31.
+            ctx.result(insights.compute(days).toString());
             ctx.contentType("application/json");
         });
 
