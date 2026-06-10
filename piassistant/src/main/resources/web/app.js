@@ -935,16 +935,30 @@ const stopBtn = document.getElementById('stopBtn');
 let currentStreamEl = null;
 let isRecording = false;
 
+// Smart autoscroll: only follow new content when the user is already near
+// the bottom, so reading scrollback never gets yanked away.
+function chatNearBottom() {
+    return chatArea.scrollHeight - chatArea.scrollTop - chatArea.clientHeight < 120;
+}
+
+function updateScrollPill() {
+    if (chatScrollPill) chatScrollPill.classList.toggle('visible', !chatNearBottom());
+}
+
 function appendChat(type, sender, text, attachmentHtml = '') {
+    const stick = chatNearBottom() || type === 'user';
     const div = document.createElement('div');
     div.className = 'chat-msg';
     const htmlContent = safeMarked(text);
     div.innerHTML = `<span class="sender ${type}">${escapeHtml(sender)}:</span><div class="text markdown-body" style="display:inline-block; vertical-align:top; margin-top:-2px">${attachmentHtml}${htmlContent}</div>`;
     chatArea.appendChild(div);
-    chatArea.scrollTop = chatArea.scrollHeight;
+    decorateChatMessage(div, type, text);
+    if (stick) chatArea.scrollTop = chatArea.scrollHeight;
+    updateScrollPill();
 }
 
 let accumulatedStreamText = "";
+let streamRenderTimer = null;
 
 function startStream() {
     accumulatedStreamText = "";
@@ -956,19 +970,119 @@ function startStream() {
     chatArea.scrollTop = chatArea.scrollHeight;
 }
 
+// Words are buffered and the markdown re-render is throttled to one parse per
+// 80ms instead of one per word — full-document marked.parse on every token
+// made long replies quadratically slow.
 function appendStreamWord(word) {
     if (!currentStreamEl) startStream();
     accumulatedStreamText += word + ' ';
+    if (!streamRenderTimer) streamRenderTimer = setTimeout(renderStreamNow, 80);
+}
+
+function renderStreamNow() {
+    streamRenderTimer = null;
+    if (!currentStreamEl) return;
+    const stick = chatNearBottom();
     currentStreamEl.innerHTML = safeMarked(accumulatedStreamText);
-    chatArea.scrollTop = chatArea.scrollHeight;
+    if (stick) chatArea.scrollTop = chatArea.scrollHeight;
+    updateScrollPill();
 }
 
 function finishStream() {
+    if (streamRenderTimer) { clearTimeout(streamRenderTimer); streamRenderTimer = null; }
     if (currentStreamEl) {
-        currentStreamEl.closest('.chat-msg').classList.remove('streaming');
+        currentStreamEl.innerHTML = safeMarked(accumulatedStreamText);
+        const msgDiv = currentStreamEl.closest('.chat-msg');
+        msgDiv.classList.remove('streaming');
+        decorateChatMessage(msgDiv, 'assistant', accumulatedStreamText);
         currentStreamEl = null;
+        if (chatNearBottom()) chatArea.scrollTop = chatArea.scrollHeight;
+        updateScrollPill();
     }
 }
+
+// ── Message actions (copy / edit / regenerate / code copy) ──
+
+function decorateChatMessage(div, type, rawText) {
+    if (div.querySelector('.msg-actions')) return;
+
+    const actions = document.createElement('div');
+    actions.className = 'msg-actions';
+    const addBtn = (label, title, fn) => {
+        const b = document.createElement('button');
+        b.className = 'msg-action-btn';
+        b.textContent = label;
+        b.title = title;
+        b.addEventListener('click', fn);
+        actions.appendChild(b);
+    };
+
+    addBtn('⧉', 'Copy message', () => {
+        copyTextToClipboard(rawText);
+        if (typeof toast === 'function') toast('Message copied');
+    });
+    if (type === 'user') {
+        addBtn('✎', 'Edit & resend', () => {
+            chatInput.value = rawText;
+            chatInput.focus();
+        });
+    }
+    if (type === 'assistant') {
+        addBtn('↻', 'Regenerate reply', () => regenerateLastReply());
+    }
+    div.appendChild(actions);
+
+    // Copy buttons on fenced code blocks. Added after sanitization on the
+    // final render only — safeMarked strips <button>, so these must be real
+    // DOM appends, never part of the markdown HTML.
+    div.querySelectorAll('pre').forEach(pre => {
+        if (pre.querySelector('.code-copy-btn')) return;
+        const code = pre.querySelector('code');
+        const btn = document.createElement('button');
+        btn.className = 'code-copy-btn';
+        btn.textContent = 'COPY';
+        btn.title = 'Copy code';
+        btn.addEventListener('click', () => {
+            copyTextToClipboard(code ? code.innerText : pre.innerText);
+            btn.textContent = 'COPIED';
+            if (typeof toast === 'function') toast('Code copied');
+            setTimeout(() => { btn.textContent = 'COPY'; }, 1500);
+        });
+        pre.appendChild(btn);
+    });
+}
+
+let lastSentText = '';
+
+function regenerateLastReply() {
+    if (!lastSentText) {
+        if (typeof toast === 'function') toast('Nothing to regenerate yet', { type: 'warn' });
+        return;
+    }
+    sendWS({ type: 'stop' });
+    sendWS({
+        type: 'chat', text: lastSentText, source: 'web',
+        modelOverride: modelOverride,
+        engine: (typeof chatEngine !== 'undefined' ? chatEngine : 'groq')
+    });
+}
+
+// Scroll-to-bottom pill (appears while reading scrollback)
+const chatScrollPill = (() => {
+    const homePanel = document.getElementById('panel-home');
+    if (!homePanel) return null;
+    const pill = document.createElement('button');
+    pill.className = 'scroll-pill';
+    pill.textContent = '▼ LATEST';
+    pill.title = 'Jump to newest message';
+    pill.addEventListener('click', () => {
+        chatArea.scrollTop = chatArea.scrollHeight;
+        updateScrollPill();
+    });
+    homePanel.appendChild(pill);
+    chatArea.addEventListener('scroll', updateScrollPill);
+    return pill;
+})();
 
 function handleSend() {
     const text = chatInput.value.trim();
@@ -984,7 +1098,8 @@ function handleSend() {
     }
 
     appendChat('user', 'You', text || '[File attached]', labelHtml);
-    
+    if (text) lastSentText = text;
+
     const payload = { type: 'chat', text: text, source: 'web', modelOverride: modelOverride, engine: (typeof chatEngine !== 'undefined' ? chatEngine : 'groq') };
     if (currentImageBase64) {
         payload.image = currentImageBase64;

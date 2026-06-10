@@ -4272,3 +4272,103 @@ body {
     text-align: center;
     padding: 8px 0;
 }
+
+/* ════════════════════════════════════════════════════
+   Chat message actions + scroll pill
+   ════════════════════════════════════════════════════ */
+
+.chat-msg { position: relative; }
+
+.msg-actions {
+    position: absolute;
+    top: 0;
+    right: 4px;
+    display: flex;
+    gap: 4px;
+    opacity: 0;
+    transition: opacity var(--transition);
+}
+
+.chat-msg:hover .msg-actions { opacity: 1; }
+
+@media (hover: none) {
+    .msg-actions { opacity: 0.6; }
+}
+
+.msg-action-btn {
+    background: var(--bg-input);
+    border: 1px solid var(--border-dark);
+    border-radius: 4px;
+    color: var(--text-muted);
+    font-size: 11px;
+    line-height: 1;
+    padding: 4px 6px;
+    cursor: pointer;
+    transition: all var(--transition);
+}
+
+.msg-action-btn:hover {
+    color: var(--accent-green);
+    border-color: var(--accent-green);
+}
+
+.markdown-body pre { position: relative; }
+
+.code-copy-btn {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-medium);
+    border-radius: 4px;
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    padding: 3px 7px;
+    cursor: pointer;
+    opacity: 0;
+    transition: all var(--transition);
+}
+
+.markdown-body pre:hover .code-copy-btn { opacity: 1; }
+
+@media (hover: none) {
+    .code-copy-btn { opacity: 0.6; }
+}
+
+.code-copy-btn:hover {
+    color: var(--accent-green);
+    border-color: var(--accent-green);
+}
+
+#panel-home { position: relative; }
+
+.scroll-pill {
+    position: absolute;
+    bottom: 72px;
+    left: 50%;
+    transform: translateX(-50%) translateY(8px);
+    z-index: 5;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-light);
+    border-radius: 999px;
+    color: var(--accent-green);
+    font-family: var(--font-sans);
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 1.5px;
+    padding: 6px 14px;
+    cursor: pointer;
+    opacity: 0;
+    pointer-events: none;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+    transition: opacity var(--transition), transform var(--transition);
+}
+
+.scroll-pill.visible {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateX(-50%) translateY(0);
+}
