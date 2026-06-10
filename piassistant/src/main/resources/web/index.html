@@ -3,7 +3,7 @@
 
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Sentient Assistant</title>
     <meta name="description"
         content="Sentient — AI-powered personal assistant with focus timer, task management, and voice control">
@@ -12,9 +12,10 @@
     <link
         href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600;700&family=Inter:wght@300;400;500;600;700&display=swap"
         rel="stylesheet">
-    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="styles.css?v=2">
     <link rel="manifest" href="/manifest.webmanifest">
     <link rel="icon" type="image/svg+xml" href="/icon.svg">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
     <meta name="theme-color" content="#0d0d0d">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -61,6 +62,10 @@
         <button class="nav-btn" id="nav-agents" data-panel="agents">
             <span class="nav-icon">⚡</span>
             <span class="nav-label">AGENTS</span>
+        </button>
+        <button class="nav-btn" id="nav-insights" data-panel="insights">
+            <span class="nav-icon">∿</span>
+            <span class="nav-label">PULSE</span>
         </button>
         <button class="nav-btn" id="nav-settings" data-panel="settings">
             <span class="nav-icon">⚙</span>
@@ -284,6 +289,14 @@
             <div class="sleep-content">
                 <div class="huge-clock" id="sleepClock">00:00 AM</div>
                 <button class="wake-btn" id="wakeBtn">WAKE SYSTEM</button>
+                <div class="alarm-section">
+                    <div class="panel-sub-header">ALARMS</div>
+                    <div class="alarm-add-row">
+                        <input type="time" class="form-input alarm-input" id="alarmTimeInput">
+                        <button class="timer-btn play-btn" id="alarmAddBtn">+ SET</button>
+                    </div>
+                    <div class="alarm-list" id="alarmList"></div>
+                </div>
             </div>
         </section>
 
@@ -1140,6 +1153,17 @@
                 </div>
             </div>
         </section>
+        <!-- PULSE Panel — proactive insights dashboard -->
+        <section class="panel" id="panel-insights" style="display:none">
+            <div class="panel-header">
+                <div class="panel-accent insights-accent"></div>
+                <h2 class="panel-title">PULSE</h2>
+                <button class="panel-close" data-panel="insights">✕</button>
+            </div>
+            <div class="insights-content" id="insightsContent">
+                <div class="memory-empty">Loading…</div>
+            </div>
+        </section>
     </main>
 
     <!-- ─── Setup Wizard (first-run onboarding) ─────────── -->
@@ -1170,13 +1194,17 @@
         </div>
     </div>
 
-    <!-- Pinned (not "latest") so a silent marked major bump can't change parse()
-         behaviour or break chat rendering. app.js sanitizes marked output via
-         safeMarked(); TODO: vendor this file locally for offline/LAN installs. -->
-    <script src="https://cdn.jsdelivr.net/npm/marked@12.0.0/marked.min.js"></script>
+    <!-- marked is vendored locally (pinned 12.0.0) so chat rendering works on
+         pure-offline/LAN installs and a silent major bump can't change parse()
+         behaviour. app.js sanitizes marked output via safeMarked(). -->
+    <script src="/vendor/marked.min.js"></script>
     <script src="https://sdk.scdn.co/spotify-player.js"></script>
-    <script src="app.js"></script>
-    <script src="setup-wizard.js"></script>
+    <script src="app.js?v=2"></script>
+    <script src="setup-wizard.js?v=2"></script>
+    <script src="toasts.js?v=2"></script>
+    <script src="palette.js?v=2"></script>
+    <script src="insights.js?v=2"></script>
+    <script src="pwa.js?v=2"></script>
 </body>
 
 </html>
