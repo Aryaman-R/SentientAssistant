@@ -34,7 +34,6 @@ public class LocalLlmService {
 
     private static final String DEFAULT_BASE_URL = "http://127.0.0.1:8080";
     private static final String DEFAULT_MODEL = "local";
-    private static final int MAX_HISTORY_TURNS = 10;
     private static final int CHAT_TIMEOUT_SECONDS = 180; // local models can be slow
 
     private static final Path CONFIG_FILE = Paths.get(
@@ -42,7 +41,8 @@ public class LocalLlmService {
 
     private final HttpClient client;
     private final Gson gson = new Gson();
-    private final List<JsonObject> conversationHistory = new ArrayList<>();
+    // Session-keyed history; WebServer injects the store shared by all engines.
+    private ChatHistoryStore history = new ChatHistoryStore();
 
     private volatile String baseUrl = DEFAULT_BASE_URL;
     private volatile String model = DEFAULT_MODEL;
@@ -77,7 +77,10 @@ public class LocalLlmService {
     public boolean hasAuthToken() { return !authToken.isEmpty(); }
     public boolean isEnabled() { return enabled; }
 
-    public void clearHistory() { conversationHistory.clear(); }
+    public void clearHistory() { history.clearAll(); }
+
+    /** Share one history store across engines (called once at wiring time). */
+    public void useSharedHistory(ChatHistoryStore store) { this.history = store; }
 
     // ── Health check ────────────────────────────────────
 
@@ -163,27 +166,27 @@ public class LocalLlmService {
     public CompletableFuture<String> processCommand(String userPrompt, String modelOverride,
                                                     String imageBase64, String fileName, String fileType,
                                                     String memoryBlock) {
+        return processCommand(userPrompt, modelOverride, imageBase64, fileName, fileType, memoryBlock, null);
+    }
+
+    /**
+     * Full variant with an explicit chat-session id (STRETCH §3). Null/blank
+     * falls back to the shared "default" session.
+     */
+    public CompletableFuture<String> processCommand(String userPrompt, String modelOverride,
+                                                    String imageBase64, String fileName, String fileType,
+                                                    String memoryBlock, String sessionId) {
         return CompletableFuture.supplyAsync(() -> {
             String prompt = inlineAttachmentsIfTextual(userPrompt, imageBase64, fileName, fileType);
             String systemPrompt = buildSystemPrompt(memoryBlock);
             String useModel = (modelOverride != null && !modelOverride.isBlank()
                     && !"AUTO".equalsIgnoreCase(modelOverride)) ? modelOverride : model;
 
-            String response = callServer(useModel, prompt, imageBase64, fileType, systemPrompt);
+            String response = callServer(useModel, prompt, imageBase64, fileType, systemPrompt,
+                    history.snapshot(sessionId));
 
-            if (!response.startsWith("Error:") && !response.startsWith("Sorry,")) {
-                JsonObject u = new JsonObject();
-                u.addProperty("role", "user");
-                u.addProperty("content", prompt);
-                conversationHistory.add(u);
-                JsonObject a = new JsonObject();
-                a.addProperty("role", "assistant");
-                a.addProperty("content", response);
-                conversationHistory.add(a);
-                while (conversationHistory.size() > MAX_HISTORY_TURNS * 2) {
-                    conversationHistory.remove(0);
-                    conversationHistory.remove(0);
-                }
+            if (!ChatHistoryStore.isErrorReply(response)) {
+                history.appendTurn(sessionId, prompt, response);
             }
             return response;
         });
@@ -232,7 +235,8 @@ public class LocalLlmService {
     }
 
     private String callServer(String useModel, String prompt, String imageBase64, String fileType, String systemPrompt) {
-        return callServer(useModel, prompt, imageBase64, fileType, systemPrompt, conversationHistory);
+        // history-free convenience (testChat); chat turns pass an explicit snapshot
+        return callServer(useModel, prompt, imageBase64, fileType, systemPrompt, java.util.List.of());
     }
 
     private String callServer(String useModel, String prompt, String imageBase64, String fileType,

@@ -34,9 +34,10 @@ public class GroqService {
     private final HttpClient client;
     private final Gson gson;
 
-    // Conversation history for the CHAT model (user + assistant turns)
-    private final List<JsonObject> conversationHistory = new ArrayList<>();
-    private static final int MAX_HISTORY_TURNS = 10; // keep last 10 pairs (20 messages)
+    // Session-keyed conversation history for the CHAT model. Defaults to a
+    // private store; WebServer injects ONE shared store into all engines so a
+    // session keeps its context across engine switches.
+    private ChatHistoryStore history = new ChatHistoryStore();
     private static final int MAX_RETRIES = 2; // retry transient errors once
 
     public GroqService() {
@@ -47,9 +48,14 @@ public class GroqService {
         this.gson = new Gson();
     }
 
-    /** Clear conversation history (e.g. on session end). */
+    /** Share one history store across engines (called once at wiring time). */
+    public void useSharedHistory(ChatHistoryStore store) {
+        this.history = store;
+    }
+
+    /** Clear all conversation history (e.g. on full reset). */
     public void clearHistory() {
-        conversationHistory.clear();
+        history.clearAll();
     }
 
     /**
@@ -75,6 +81,14 @@ public class GroqService {
      * the prompt is unchanged.
      */
     public CompletableFuture<String> processCommand(String userPrompt, String modelOverride, String imageBase64, String fileName, String fileType, String memoryBlock) {
+        return processCommand(userPrompt, modelOverride, imageBase64, fileName, fileType, memoryBlock, null);
+    }
+
+    /**
+     * Full variant with an explicit chat-session id (STRETCH §3). Null/blank
+     * falls back to the shared "default" session.
+     */
+    public CompletableFuture<String> processCommand(String userPrompt, String modelOverride, String imageBase64, String fileName, String fileType, String memoryBlock, String sessionId) {
         return CompletableFuture.supplyAsync(() -> {
 
             String finalPrompt = userPrompt;
@@ -141,29 +155,12 @@ public class GroqService {
                 String systemPrompt = Prompts.chatSystemPrompt();
 
                 systemPrompt = appendMemory(systemPrompt, memoryBlock);
-                String response = callGroqApi(CHAT_MODEL, finalPrompt, null, conversationHistory, systemPrompt);
+                String response = callGroqApi(CHAT_MODEL, finalPrompt, null, history.snapshot(sessionId), systemPrompt);
 
-                // Only store history when the response is a genuine AI reply (not a service
-                // error)
-                boolean isApiError = response.startsWith("Sorry, the AI service returned an error") ||
-                        response.startsWith("Error: Could not reach the AI service") ||
-                        response.startsWith("Error: Request interrupted");
-                if (!isApiError) {
-                    JsonObject userMsg = new JsonObject();
-                    userMsg.addProperty("role", "user");
-                    userMsg.addProperty("content", finalPrompt);
-                    conversationHistory.add(userMsg);
-
-                    JsonObject assistantMsg = new JsonObject();
-                    assistantMsg.addProperty("role", "assistant");
-                    assistantMsg.addProperty("content", response);
-                    conversationHistory.add(assistantMsg);
-
-                    // Trim history if it gets too long (keep last N pairs)
-                    while (conversationHistory.size() > MAX_HISTORY_TURNS * 2) {
-                        conversationHistory.remove(0);
-                        conversationHistory.remove(0);
-                    }
+                // Only store history when the response is a genuine AI reply
+                // (not a service error banner)
+                if (!ChatHistoryStore.isErrorReply(response)) {
+                    history.appendTurn(sessionId, finalPrompt, response);
                 }
 
                 return response;
@@ -378,10 +375,15 @@ public class GroqService {
     }
 
     public void extractSessionProfile() {
-        if (conversationHistory.isEmpty()) return;
-        
+        extractSessionProfile(null);
+    }
+
+    /** Mine one session's history for profile facts (background LLM pass). */
+    public void extractSessionProfile(String sessionId) {
+        List<JsonObject> historySnapshot = history.snapshot(sessionId);
+        if (historySnapshot.isEmpty()) return;
+
         System.out.println("--> Extracting session profile from history...");
-        List<JsonObject> historySnapshot = new ArrayList<>(conversationHistory);
         
         CompletableFuture.runAsync(() -> {
             StringBuilder sb = new StringBuilder();

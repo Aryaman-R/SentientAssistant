@@ -29,7 +29,6 @@ public class OpenClawService {
 
     private static final String DEFAULT_BASE_URL = "http://127.0.0.1:18789";
     private static final String DEFAULT_MODEL = "openclaw/default";
-    private static final int MAX_HISTORY_TURNS = 10;
     private static final int TIMEOUT_SECONDS = 60;
 
     /** Persists the "remote vs local" toggle and credentials so it survives restarts. */
@@ -38,7 +37,8 @@ public class OpenClawService {
 
     private final HttpClient client;
     private final Gson gson = new Gson();
-    private final List<JsonObject> conversationHistory = new ArrayList<>();
+    // Session-keyed history; WebServer injects the store shared by all engines.
+    private ChatHistoryStore history = new ChatHistoryStore();
 
     private volatile String localBaseUrl = DEFAULT_BASE_URL;
     private volatile String remoteBaseUrl = "";
@@ -100,7 +100,10 @@ public class OpenClawService {
     public String getLocalBaseUrl() { return localBaseUrl; }
     public String getRemoteBaseUrl() { return remoteBaseUrl; }
 
-    public void clearHistory() { conversationHistory.clear(); }
+    public void clearHistory() { history.clearAll(); }
+
+    /** Share one history store across engines (called once at wiring time). */
+    public void useSharedHistory(ChatHistoryStore store) { this.history = store; }
 
     // ── Health check ────────────────────────────────────
 
@@ -180,6 +183,16 @@ public class OpenClawService {
     public CompletableFuture<String> processCommand(String userPrompt, String modelOverride,
                                                     String imageBase64, String fileName, String fileType,
                                                     String memoryBlock) {
+        return processCommand(userPrompt, modelOverride, imageBase64, fileName, fileType, memoryBlock, null);
+    }
+
+    /**
+     * Full variant with an explicit chat-session id (STRETCH §3). Null/blank
+     * falls back to the shared "default" session.
+     */
+    public CompletableFuture<String> processCommand(String userPrompt, String modelOverride,
+                                                    String imageBase64, String fileName, String fileType,
+                                                    String memoryBlock, String sessionId) {
         return CompletableFuture.supplyAsync(() -> {
             String prompt = inlineAttachmentsIfTextual(userPrompt, imageBase64, fileName, fileType);
 
@@ -191,24 +204,12 @@ public class OpenClawService {
                     ? modelOverride
                     : defaultModel;
 
-            String response = callGateway(model, prompt, imageBase64, fileType, systemPrompt);
+            String response = callGateway(model, prompt, imageBase64, fileType, systemPrompt,
+                    history.snapshot(sessionId));
 
             // Record turn in history only if it wasn't an error reply
-            if (!response.startsWith("Error:") && !response.startsWith("Sorry,")) {
-                JsonObject userMsg = new JsonObject();
-                userMsg.addProperty("role", "user");
-                userMsg.addProperty("content", prompt);
-                conversationHistory.add(userMsg);
-
-                JsonObject assistantMsg = new JsonObject();
-                assistantMsg.addProperty("role", "assistant");
-                assistantMsg.addProperty("content", response);
-                conversationHistory.add(assistantMsg);
-
-                while (conversationHistory.size() > MAX_HISTORY_TURNS * 2) {
-                    conversationHistory.remove(0);
-                    conversationHistory.remove(0);
-                }
+            if (!ChatHistoryStore.isErrorReply(response)) {
+                history.appendTurn(sessionId, prompt, response);
             }
 
             return response;
@@ -259,7 +260,8 @@ public class OpenClawService {
     }
 
     private String callGateway(String model, String prompt, String imageBase64, String fileType, String systemPrompt) {
-        return callGateway(model, prompt, imageBase64, fileType, systemPrompt, conversationHistory);
+        // history-free convenience (testChat); chat turns pass an explicit snapshot
+        return callGateway(model, prompt, imageBase64, fileType, systemPrompt, java.util.List.of());
     }
 
     private String callGateway(String model, String prompt, String imageBase64, String fileType,
